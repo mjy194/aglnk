@@ -884,7 +884,7 @@ function ReposView({
                 </div>
 
                 {activeClients.length === 0 ? (
-                  <div className="meta-time">当前没有活跃客户端，请先在“客户端接入”页接入 Gemini 或 Dot。</div>
+                  <div className="meta-time">当前没有活跃 Agent，请先在“Agent 管理”页接入 Gemini 或 Dot。</div>
                 ) : availableAgents.length === 0 ? (
                   <div className="meta-time" style={{ marginBottom: 10 }}>
                     所有活跃 Agent 均已添加到本仓库，可在下方直接调整权限或移除。
@@ -988,7 +988,6 @@ function AccessView({
   onCreateGemini,
   onSaveAlias,
   onRevoke,
-  onGoRepos,
   onCopied
 }: {
   state: AdminState;
@@ -996,7 +995,6 @@ function AccessView({
   onCreateGemini: (redirectUri: string, alias: string) => Promise<GeminiCredentials>;
   onSaveAlias: (client: string, alias: string) => Promise<void>;
   onRevoke: (client: string) => Promise<void>;
-  onGoRepos: () => void;
   onCopied: (msg: string) => void;
 }) {
   const [showCreate, setShowCreate] = useState(false);
@@ -1066,13 +1064,10 @@ function AccessView({
       <div className="panel">
         <div className="panel-head">
           <div>
-            <h2>已接入客户端（{activeClients.length}）</h2>
-            <p>支持为任意客户端设置易记别名（MCP 可通过 <code>whoami</code> 与任务详情感知）；仓库权限请在“仓库管理”页统一配置。</p>
+            <h2>Agent 管理（{activeClients.length}）</h2>
+            <p>管理已接入的 Gemini / Dot 实例并设置易记别名，MCP 可通过 <code>whoami</code> 与任务详情感知。</p>
           </div>
           <div className="row-actions">
-            <button type="button" className="btn btn-sm" onClick={onGoRepos}>
-              管理仓库权限 →
-            </button>
             <button
               type="button"
               className="btn btn-sm"
@@ -1671,7 +1666,7 @@ function App() {
                     ...state.policy.map(p => p.repo.toLowerCase())
                   ]).size
                 ],
-                ["access", "客户端接入", activeClients.length],
+                ["access", "Agent 管理", activeClients.length],
                 ["diagnostics", "产物与事件", state.artifacts.length]
               ] as const
             ).map(([id, label, count]) => (
@@ -1734,7 +1729,6 @@ function App() {
               mutate("client/alias", { client, alias }, "POST", alias ? "已保存客户端别名" : "已清除客户端别名")
             }
             onRevoke={client => mutate("revoke", { client }, "POST", "已撤销客户端及相关授权")}
-            onGoRepos={() => setView("repos")}
             onCopied={flashNotice}
           />
         )}
