@@ -1,0 +1,15 @@
+node_modules/
+.wrangler/
+.dev.vars*
+!.dev.vars.example
+dist/
+.deploy/
+wrangler.deploy.*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+/.agents/
+/.aws/
+/.codex/

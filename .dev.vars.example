@@ -1,0 +1,11 @@
+PUBLIC_ORIGIN=http://localhost:8787
+ADMIN_KEY=replace-with-a-unique-32-plus-character-secret
+GEMINI_PAIR_KEY=replace-with-another-unique-secret
+DOT_PAIR_KEY=replace-with-a-third-unique-secret
+# Both callback settings must be filled with OpenAI's verified callback hostname and dedicated route prefix.
+# CALLBACK_HOST=
+# CALLBACK_PATH_PREFIX=
+# WEBHOOK_ENCRYPTION_KEY=base64-of-32-random-bytes
+# GITHUB_APP_ID=
+# GITHUB_INSTALLATION_ID=
+# GITHUB_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
