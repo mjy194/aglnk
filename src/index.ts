@@ -170,9 +170,9 @@ app.use("/admin/api/*",async(c,next)=>{
 const uuid=z.string().uuid();
 app.get("/admin/api/state",async c=>{
   const rows=await c.env.DB.batch([
-    c.env.DB.prepare("SELECT id,role,EXISTS(SELECT 1 FROM revoked WHERE client=id) revoked FROM clients"),
+    c.env.DB.prepare("SELECT id,role,alias,EXISTS(SELECT 1 FROM revoked WHERE client=id) revoked FROM clients"),
     c.env.DB.prepare("SELECT * FROM policy"),
-    c.env.DB.prepare("SELECT id,client,thread,parent,kind,status,created,updated,body,result FROM requests ORDER BY created DESC, id DESC LIMIT 50"),
+    c.env.DB.prepare("SELECT id,client,thread,parent,kind,title,status,created,updated,body,result FROM requests ORDER BY created DESC, id DESC LIMIT 50"),
     c.env.DB.prepare("SELECT id,request,report_key,body,created FROM reports WHERE request IN (SELECT id FROM requests ORDER BY created DESC, id DESC LIMIT 50) ORDER BY created DESC, rowid DESC LIMIT 200"),
     c.env.DB.prepare("SELECT id,owner,thread,expires FROM subscriptions ORDER BY expires DESC LIMIT 50"),
     c.env.DB.prepare("SELECT * FROM artifacts ORDER BY created DESC LIMIT 50"),
@@ -188,22 +188,32 @@ const geminiRedirect=z.string().trim().max(2048).refine(uri=>{
   return url.origin==="https://oauth-redirect.googleusercontent.com" && !url.username && !url.password &&
     /^\/[ar]\/[^/]+$/.test(url.pathname) && !uri.includes("#");
 });
+const clientAliasSchema=z.string().trim().max(60).refine(s=>s.length===0||/^[^\r\n\x00-\x1f]+$/.test(s));
 app.post("/admin/api/gemini-client",async c=>{
   if(!originMatches(c.req.raw)) return c.text("请求来源与管理台地址不匹配。",403,privateHeaders);
-  const parsed=z.object({redirect_uri:geminiRedirect}).safeParse(await input(c.req.raw));
+  const parsed=z.object({redirect_uri:geminiRedirect,alias:clientAliasSchema.optional()}).safeParse(await input(c.req.raw));
   if(!parsed.success) return c.text("请填写从 Gemini 复制的完整重定向 URI。",400,privateHeaders);
 
+  const alias=parsed.data.alias||null;
   const oauth=getOAuthApi(oauthOptions(c.env),c.env);
   // The provider's default confidential client accepts both Basic and POST authentication.
-  const {clientId,clientSecret}=await oauth.createClient({clientName:"Gemini",redirectUris:[parsed.data.redirect_uri]});
+  const {clientId,clientSecret}=await oauth.createClient({clientName:alias??"Gemini",redirectUris:[parsed.data.redirect_uri]});
   try {
     if(!clientSecret) throw new Error("Missing OAuth client secret");
-    await stmt(c.env,"INSERT INTO clients(id,role) VALUES(?,?)",clientId,"gemini").run();
+    await stmt(c.env,"INSERT INTO clients(id,role,alias) VALUES(?,?,?)",clientId,"gemini",alias).run();
   } catch (error) {
     await oauth.deleteClient(clientId).catch(()=>{});
     throw error;
   }
-  return c.json({client_id:clientId,client_secret:clientSecret},201,privateHeaders);
+  return c.json({client_id:clientId,client_secret:clientSecret,alias},201,privateHeaders);
+});
+app.post("/admin/api/client/alias",async c=>{
+  const parsed=z.object({client:z.string().min(1).max(500),alias:clientAliasSchema}).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success) return c.text("别名格式无效（需单行且不超过 60 字）。",400,privateHeaders);
+  const alias=parsed.data.alias||null;
+  const updated=await stmt(c.env,"UPDATE clients SET alias=? WHERE id=? RETURNING id",alias,parsed.data.client).first();
+  if(!updated) return c.text("Client not found",404,privateHeaders);
+  return c.json({ok:true,alias},200,privateHeaders);
 });
 app.post("/admin/api/policy",async c=>{
   const a=z.object({client:z.string().min(1).max(500),repo:repoSchema,mode:z.enum(["none","read","write"])}).safeParse(await input(c.req.raw));

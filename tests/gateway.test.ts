@@ -121,7 +121,7 @@ beforeAll(async()=>{
       return new Response(null,{status:webhookStatus});
     }
   }]});
-  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8")].join("\n");
+  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8")].join("\n");
   const database=await db();
   await database.batch(sql.split(";").map(s=>s.trim()).filter(Boolean).map(s=>database.prepare(s)));
   dot=await connect("dot"); gem=await connect("gemini"); other=await connect("gemini");
@@ -131,8 +131,8 @@ afterAll(async()=>{await worker?.dispose();});
 describe("aglnk worker",()=>{
   it("issues a private Gemini OAuth client from the admin console and binds it to Gemini",async()=>{
     const redirect="https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-fixture";
-    const create=(uri=redirect,key=admin,requestOrigin=origin)=>worker.dispatchFetch(origin+"/admin/api/gemini-client",{
-      ...post({redirect_uri:uri}),headers:{"Content-Type":"application/json",Authorization:"Bearer "+key,Origin:requestOrigin}
+    const create=(uri=redirect,key=admin,requestOrigin=origin,alias?:string)=>worker.dispatchFetch(origin+"/admin/api/gemini-client",{
+      ...post({redirect_uri:uri,alias}),headers:{"Content-Type":"application/json",Authorization:"Bearer "+key,Origin:requestOrigin}
     });
     expect((await create(redirect,"wrong")).status).toBe(401);
     expect((await create(redirect,admin,"https://wrong.example.test")).status).toBe(403);
@@ -141,11 +141,18 @@ describe("aglnk worker",()=>{
     const created=await create();
     expect(created.status).toBe(201);
     expect(created.headers.get("Cache-Control")).toBe("no-store");
-    const {client_id:id,client_secret:secret}=await created.json() as {client_id:string;client_secret:string};
+    const {client_id:id,client_secret:secret,alias}=await created.json() as {client_id:string;client_secret:string;alias:string|null};
+    expect(alias).toBeNull();
     expect(typeof secret==="string"&&secret.length>=32).toBe(true);
     const state=await (await api("state")).text();
-    expect(JSON.parse(state).clients).toContainEqual({id,role:"gemini",revoked:0});
+    expect(JSON.parse(state).clients).toContainEqual({id,role:"gemini",alias:null,revoked:0});
     expect(state.includes(secret)).toBe(false);
+    const named=await create(redirect,admin,origin,"  Named Gemini  ");
+    expect(named.status).toBe(201);
+    const namedClient=await named.json() as {client_id:string;alias:string};
+    expect(namedClient.alias).toBe("Named Gemini");
+    expect((await (await api("state")).json() as {clients:unknown[]}).clients)
+      .toContainEqual({id:namedClient.client_id,role:"gemini",alias:"Named Gemini",revoked:0});
 
     expect((await authorizeClient(id,redirect,"dot")).consent.status).toBe(409);
     const {consent,verifier}=await authorizeClient(id,redirect,"gemini");
@@ -371,6 +378,19 @@ describe("aglnk worker",()=>{
     await expect.poll(()=>deliveries.some(d=>d.data.request_id===rotReq.id)).toBe(true);
     await drain();
     expect(await database.prepare("SELECT state FROM deliveries WHERE subscription=? AND request=?").bind(subRes.result.id,rotReq.id).first("state")).toBe("pending");
+    const titleKey=nonce();
+    const titled=await tool(gem.access_token,"ask_dot",{kind:"discussion",title:"  Fix admin console  ",message:"Need title support",request_key:titleKey,wait_seconds:0});
+    expect(titled.title).toBe("Fix admin console");
+    expect((await tool(gem.access_token,"get_result",{id:titled.id})).title).toBe("Fix admin console");
+    expect((await tool(dot.access_token,"get_request",{id:titled.id})).title).toBe("Fix admin console");
+    expect((await api("client/alias",{client:gem.id,alias:"  Main Gemini  "})).status).toBe(200);
+    expect((await api("client/alias",{client:dot.id,alias:"Build Dot"})).status).toBe(200);
+    expect((await api("client/alias",{client:"missing-client",alias:"Nope"})).status).toBe(404);
+    expect(await tool(gem.access_token,"whoami",{})).toEqual({client:gem.id,role:"gemini",alias:"Main Gemini"});
+    expect(await tool(dot.access_token,"whoami",{})).toEqual({client:dot.id,role:"dot",alias:"Build Dot"});
+    expect((await tool(dot.access_token,"get_request",{id:titled.id})).client_alias).toBe("Main Gemini");
+    expect((await tool(gem.access_token,"get_result",{id:titled.id})).client_alias).toBe("Main Gemini");
+    expect(await tool(gem.access_token,"ask_dot",{kind:"discussion",title:"Other title",message:"Need title support",request_key:titleKey,wait_seconds:0},true)).toContain("different input");
     const badLogin=await worker.dispatchFetch(origin+"/admin/api/login",{...post({key:"wrong"}),headers:{"Content-Type":"application/json",Origin:origin}});
     expect(badLogin.status).toBe(401);
     const loginRes=await worker.dispatchFetch(origin+"/admin/api/login",{...post({key:admin}),headers:{"Content-Type":"application/json",Origin:origin}});
@@ -383,7 +403,7 @@ describe("aglnk worker",()=>{
     const stateRes=await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie}});
     expect(stateRes.status).toBe(200);
     expect(stateRes.headers.get("Set-Cookie")).toBeNull();
-    expect(await stateRes.json()).toMatchObject({reports:expect.any(Array),requests:expect.arrayContaining([expect.objectContaining({client:gem.id,updated:expect.any(Number)})])});
+    expect(await stateRes.json()).toMatchObject({reports:expect.any(Array),requests:expect.arrayContaining([expect.objectContaining({id:titled.id,client:gem.id,title:"Fix admin console",updated:expect.any(Number)})])});
     expect((await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie+"x"}})).status).toBe(401);
     expect((await worker.dispatchFetch(origin+"/admin/api/policy",{...post({client:gem.id,repo:"test/app",mode:"read"}),headers:{"Content-Type":"application/json",Cookie:adminCookie}})).status).toBe(403);
     expect((await worker.dispatchFetch(origin+"/admin/api/policy",{...post({client:gem.id,repo:"test/app",mode:"read"}),headers:{"Content-Type":"application/json",Cookie:adminCookie,Origin:"https://wrong.example.test"}})).status).toBe(403);

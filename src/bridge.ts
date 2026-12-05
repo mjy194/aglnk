@@ -1,5 +1,5 @@
 import { type Env, type Principal, Problem, now, stmt } from "./model";
-type Req = {id:string;client:string;request_key:string;thread:string;parent:string|null;kind:string;body:string;status:string;created:number;ready:number|null;updated:number;result:string|null};
+type Req = {id:string;client:string;request_key:string;thread:string;parent:string|null;kind:string;title:string|null;body:string;status:string;created:number;ready:number|null;updated:number;result:string|null};
 const get = (env:Env,id:string) => stmt(env,"SELECT * FROM requests WHERE id=?",id).first<Req>();
 export async function visible(env:Env,p:Principal,id:string) {
   const r = await get(env,id);
@@ -7,17 +7,17 @@ export async function visible(env:Env,p:Principal,id:string) {
     throw new Problem(-32004,"Request not found");
   return r;
 }
-export async function ask(env:Env,p:Principal,a:{request_key:string;thread?:string;parent?:string;kind:"discussion"|"task";message:string}) {
+export async function ask(env:Env,p:Principal,a:{request_key:string;thread?:string;parent?:string;kind:"discussion"|"task";title?:string;message:string}) {
   const parent = a.parent ? await visible(env,p,a.parent) : null;
   if (parent && a.thread && a.thread !== parent.thread) throw new Problem(-32602,"Thread does not match parent");
-  const t = now(), id = crypto.randomUUID();
-  await stmt(env,`INSERT INTO requests (id,client,request_key,thread,parent,kind,body,status,created,ready,updated)
-    VALUES (?,?,?,?,?,?,?,'queued',?,?,?) ON CONFLICT(client,request_key) DO NOTHING`,
-    id,p.client,a.request_key,parent?.thread ?? a.thread ?? id,a.parent ?? null,a.kind,a.message,t,t,t).run();
+  const t = now(), id = crypto.randomUUID(), reqTitle = a.title ?? null;
+  await stmt(env,`INSERT INTO requests (id,client,request_key,thread,parent,kind,title,body,status,created,ready,updated)
+    VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?) ON CONFLICT(client,request_key) DO NOTHING`,
+    id,p.client,a.request_key,parent?.thread ?? a.thread ?? id,a.parent ?? null,a.kind,reqTitle,a.message,t,t,t).run();
   const r = (await stmt(env,"SELECT * FROM requests WHERE client=? AND request_key=?",p.client,a.request_key).first<Req>())!;
-  if (r.kind !== a.kind || r.body !== a.message || r.parent !== (a.parent ?? null) || (a.thread && r.thread !== a.thread))
+  if (r.kind !== a.kind || r.body !== a.message || r.parent !== (a.parent ?? null) || (a.thread && r.thread !== a.thread) || (r.title ?? null) !== reqTitle)
     throw new Problem(-32602,"Request key was already used for different input");
-  return {id:r.id,thread:r.thread,status:r.status};
+  return {id:r.id,thread:r.thread,title:r.title ?? null,status:r.status};
 }
 export async function result(env:Env,p:Principal,id:string,full:boolean,waitSeconds=0) {
   const deadline=now()+waitSeconds*1000;
@@ -34,7 +34,8 @@ export async function result(env:Env,p:Principal,id:string,full:boolean,waitSeco
   }
   const progress = (await stmt(env,"SELECT report_key,body,created FROM reports WHERE request=? ORDER BY created DESC, rowid DESC LIMIT 20",id).all()).results;
   const artifacts = (await stmt(env,"SELECT id,name,git_sha,bytes FROM artifacts WHERE request=? ORDER BY created DESC LIMIT 50",id).all()).results;
-  return {id:r.id,thread:r.thread,parent:r.parent,kind:r.kind,status:state.status,
+  const clientRow = await stmt(env,"SELECT alias FROM clients WHERE id=?",r.client).first<{alias:string|null}>();
+  return {id:r.id,thread:r.thread,parent:r.parent,kind:r.kind,title:r.title ?? null,client_alias:clientRow?.alias ?? null,status:state.status,
     ...(full ? {message:r.body} : {}),result:state.result,progress,artifacts,
     ...(waitSeconds>0?{wait_timed_out:state.status==="queued"||state.status==="running"}:{})};
 }

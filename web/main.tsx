@@ -126,6 +126,7 @@ function UnlockView({
 
 function WorkbenchView({
   threads,
+  clientById,
   reportsByReq,
   artifactsByReq,
   selectedThread,
@@ -137,6 +138,7 @@ function WorkbenchView({
   onCopied
 }: {
   threads: ThreadGroup[];
+  clientById: Map<string, ClientRow>;
   reportsByReq: Map<string, ReportRow[]>;
   artifactsByReq: Map<string, ArtifactRow[]>;
   selectedThread: string | null;
@@ -161,10 +163,12 @@ function WorkbenchView({
       if (filter === "failed" && !t.hasFailed) return false;
       if (!q) return true;
       return (
+        t.title.toLowerCase().includes(q) ||
         t.thread.toLowerCase().includes(q) ||
         t.items.some(
           r =>
             r.id.toLowerCase().includes(q) ||
+            (r.title ?? "").toLowerCase().includes(q) ||
             r.body.toLowerCase().includes(q) ||
             (r.result ?? "").toLowerCase().includes(q)
         )
@@ -229,7 +233,7 @@ function WorkbenchView({
                     </span>
                     <span className="meta-time">{formatRelative(group.updatedAt)}</span>
                   </div>
-                  <div className="thread-title">{firstLine(group.first.body)}</div>
+                  <div className="thread-title">{group.title}</div>
                   <div className="thread-foot">
                     <span>{group.items.length} 轮</span>
                     {group.artifactCount > 0 && <span>· {group.artifactCount} 个产物</span>}
@@ -249,12 +253,17 @@ function WorkbenchView({
           <>
             <div className="detail-head">
               <div>
-                <h2>协作时间线（{activeGroup.items.length} 轮）</h2>
-                <div className="meta-left" style={{ marginTop: 4 }}>
+                <h2>{activeGroup.title}</h2>
+                <div className="meta-left" style={{ marginTop: 6 }}>
+                  <span className="badge badge-muted">共 {activeGroup.items.length} 轮</span>
                   <CopyChip value={activeGroup.thread} label={`thread:${shortId(activeGroup.thread)}`} onCopied={onCopied} />
                   <CopyChip
                     value={activeGroup.first.client}
-                    label={`gemini:${shortId(activeGroup.first.client)}`}
+                    label={
+                      clientById.get(activeGroup.first.client)?.alias?.trim()
+                        ? `${clientById.get(activeGroup.first.client)!.alias!.trim()} · ${shortId(activeGroup.first.client)}`
+                        : `gemini:${shortId(activeGroup.first.client)}`
+                    }
                     onCopied={onCopied}
                   />
                   <span className="meta-time">最近更新：{formatTime(activeGroup.updatedAt)}</span>
@@ -283,6 +292,7 @@ function WorkbenchView({
                           {meta.label}
                         </span>
                         <span className="badge badge-muted">{r.kind === "task" ? "任务" : "讨论"}</span>
+                        {r.title?.trim() && r.title.trim() !== activeGroup.title && <span className="badge badge-muted">{r.title.trim()}</span>}
                         <CopyChip value={r.id} label={`#${shortId(r.id)}`} onCopied={onCopied} />
                         <span className="meta-time">{formatTime(r.created)}</span>
                       </div>
@@ -484,27 +494,33 @@ function WorkbenchView({
   );
 }
 
+function clientDisplayLabel(c: ClientRow): string {
+  const roleLabel = c.role === "gemini" ? "Gemini" : "Dot";
+  const alias = c.alias?.trim();
+  return alias ? `${alias}（${roleLabel} · ${shortId(c.id)}）` : `${roleLabel} · ${shortId(c.id)}`;
+}
+
 function ClientCard({
   client,
-  policies,
+  policyCount,
   lastSeenMs,
   isMostRecent,
   working,
-  onSavePolicy,
+  onSaveAlias,
   onRevoke,
   onCopied
 }: {
   client: ClientRow;
-  policies: PolicyRow[];
+  policyCount: number;
   lastSeenMs: number | null;
   isMostRecent: boolean;
   working: boolean;
-  onSavePolicy: (client: string, repo: string, mode: "none" | PolicyMode) => Promise<void>;
+  onSaveAlias: (client: string, alias: string) => Promise<void>;
   onRevoke: (client: string) => Promise<void>;
   onCopied: (msg: string) => void;
 }) {
-  const [repo, setRepo] = useState("");
-  const [mode, setMode] = useState<PolicyMode>("read");
+  const [editingAlias, setEditingAlias] = useState(false);
+  const [aliasDraft, setAliasDraft] = useState(client.alias ?? "");
   const [confirmRevoke, setConfirmRevoke] = useState(false);
 
   return (
@@ -514,103 +530,82 @@ function ClientCard({
           <span className={`badge ${client.role === "gemini" ? "badge-info" : "badge-ok"}`}>
             {client.role === "gemini" ? "Gemini" : "Dot"}
           </span>
+          <strong style={{ fontSize: 14, color: "var(--text)" }}>
+            {client.alias?.trim() || "未设置别名"}
+          </strong>
           {isMostRecent && <span className="badge badge-ok">最近活跃</span>}
-          {lastSeenMs && <span className="meta-time">上次请求：{formatRelative(lastSeenMs)}</span>}
         </div>
-        {confirmRevoke ? (
-          <div className="row-actions">
+        <div className="row-actions">
+          {!editingAlias && (
             <button
               type="button"
-              className="btn btn-sm btn-danger-solid"
+              className="btn btn-sm"
               disabled={working}
-              onClick={async () => {
-                await onRevoke(client.id);
-                setConfirmRevoke(false);
+              onClick={() => {
+                setAliasDraft(client.alias ?? "");
+                setEditingAlias(true);
               }}
             >
-              确认撤销
+              {client.alias?.trim() ? "改别名" : "设别名"}
             </button>
-            <button type="button" className="btn btn-sm" onClick={() => setConfirmRevoke(false)}>
-              取消
-            </button>
-          </div>
-        ) : (
-          <button type="button" className="btn btn-sm btn-danger" disabled={working} onClick={() => setConfirmRevoke(true)}>
-            撤销客户端
-          </button>
-        )}
-      </div>
-
-      <div className="meta-left">
-        <CopyChip value={client.id} label={client.id} onCopied={onCopied} />
-      </div>
-
-      {client.role === "gemini" && (
-        <>
-          <div className="block-label" style={{ marginTop: 2 }}>
-            GitHub 仓库授权（{policies.length}）
-          </div>
-          {policies.length === 0 ? (
-            <div className="meta-time">当前未授予任何仓库权限（默认拒绝）。</div>
-          ) : (
-            <div className="policy-list">
-              {policies.map(p => (
-                <div key={p.repo} className="policy-row">
-                  <div className="meta-left">
-                    <span className="mono">{p.repo}</span>
-                    <span className={`badge ${p.mode === "write" ? "badge-warn" : "badge-ok"}`}>
-                      {p.mode === "write" ? "读写" : "只读"}
-                    </span>
-                  </div>
-                  <div className="row-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={working}
-                      onClick={() => void onSavePolicy(client.id, p.repo, p.mode === "write" ? "read" : "write")}
-                    >
-                      改{p.mode === "write" ? "只读" : "读写"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger"
-                      disabled={working}
-                      onClick={() => void onSavePolicy(client.id, p.repo, "none")}
-                    >
-                      移除
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
           )}
-
-          <form
-            className="inline-add"
-            onSubmit={async e => {
-              e.preventDefault();
-              if (!repo.trim()) return;
-              await onSavePolicy(client.id, repo.trim(), mode);
-              setRepo("");
-            }}
-          >
-            <input
-              className="input mono"
-              required
-              placeholder="新增仓库：owner/repo"
-              value={repo}
-              onChange={e => setRepo(e.target.value)}
-            />
-            <select className="select" value={mode} onChange={e => setMode(e.target.value as PolicyMode)}>
-              <option value="read">只读</option>
-              <option value="write">读写</option>
-            </select>
-            <button className="btn btn-primary btn-sm" disabled={working}>
-              授予
+          {confirmRevoke ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger-solid"
+                disabled={working}
+                onClick={async () => {
+                  await onRevoke(client.id);
+                  setConfirmRevoke(false);
+                }}
+              >
+                确认撤销
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setConfirmRevoke(false)}>
+                取消
+              </button>
+            </>
+          ) : (
+            <button type="button" className="btn btn-sm btn-danger" disabled={working} onClick={() => setConfirmRevoke(true)}>
+              撤销
             </button>
-          </form>
-        </>
+          )}
+        </div>
+      </div>
+
+      {editingAlias && (
+        <form
+          className="inline-form"
+          style={{ marginTop: 4 }}
+          onSubmit={async e => {
+            e.preventDefault();
+            await onSaveAlias(client.id, aliasDraft.trim());
+            setEditingAlias(false);
+          }}
+        >
+          <input
+            className="input"
+            maxLength={60}
+            placeholder="输入易记别名（留空则清除），MCP 可通过 whoami 感知"
+            value={aliasDraft}
+            onChange={e => setAliasDraft(e.target.value)}
+            autoFocus
+          />
+          <button type="submit" className="btn btn-primary btn-sm" disabled={working}>
+            保存
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => setEditingAlias(false)}>
+            取消
+          </button>
+        </form>
       )}
+
+      <div className="meta-left" style={{ marginTop: 4 }}>
+        <CopyChip value={client.id} label={client.id} onCopied={onCopied} />
+        <span className="meta-time">仓库授权：{policyCount} 个</span>
+        {lastSeenMs && <span className="meta-time">· 上次请求：{formatRelative(lastSeenMs)}</span>}
+      </div>
     </article>
   );
 }
@@ -619,23 +614,31 @@ function AccessView({
   state,
   working,
   onCreateGemini,
+  onSaveAlias,
   onSavePolicy,
   onRevoke,
   onCopied
 }: {
   state: AdminState;
   working: boolean;
-  onCreateGemini: (redirectUri: string) => Promise<GeminiCredentials>;
+  onCreateGemini: (redirectUri: string, alias: string) => Promise<GeminiCredentials>;
+  onSaveAlias: (client: string, alias: string) => Promise<void>;
   onSavePolicy: (client: string, repo: string, mode: "none" | PolicyMode) => Promise<void>;
   onRevoke: (client: string) => Promise<void>;
   onCopied: (msg: string) => void;
 }) {
   const [showCreate, setShowCreate] = useState(false);
+  const [showDotGuide, setShowDotGuide] = useState(false);
   const [redirectUri, setRedirectUri] = useState("");
+  const [newAlias, setNewAlias] = useState("");
   const [credentials, setCredentials] = useState<GeminiCredentials | null>(null);
   const [credError, setCredError] = useState("");
   const [creating, setCreating] = useState(false);
   const [showRevoked, setShowRevoked] = useState(false);
+
+  const [policyClient, setPolicyClient] = useState("");
+  const [policyRepo, setPolicyRepo] = useState("");
+  const [policyMode, setPolicyMode] = useState<PolicyMode>("read");
 
   const lastSeenByClient = useMemo(() => {
     const map = new Map<string, number>();
@@ -646,21 +649,38 @@ function AccessView({
     return map;
   }, [state.requests]);
 
-  const policiesByClient = useMemo(() => {
-    const map = new Map<string, PolicyRow[]>();
-    for (const p of state.policy) {
-      const list = map.get(p.client) ?? [];
-      list.push(p);
-      map.set(p.client, list);
-    }
+  const clientById = useMemo(() => {
+    const map = new Map<string, ClientRow>();
+    for (const c of state.clients) map.set(c.id, c);
     return map;
-  }, [state.policy]);
+  }, [state.clients]);
 
   const activeClients = useMemo(() => {
     return state.clients
       .filter(c => !c.revoked)
       .sort((a, b) => (lastSeenByClient.get(b.id) ?? 0) - (lastSeenByClient.get(a.id) ?? 0));
   }, [state.clients, lastSeenByClient]);
+
+  const effectivePolicyClient = useMemo(() => {
+    if (policyClient && activeClients.some(c => c.id === policyClient)) return policyClient;
+    return activeClients[0]?.id ?? "";
+  }, [policyClient, activeClients]);
+
+  const policyCountByClient = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of state.policy) map.set(p.client, (map.get(p.client) ?? 0) + 1);
+    return map;
+  }, [state.policy]);
+
+  const policiesByRepo = useMemo(() => {
+    const map = new Map<string, PolicyRow[]>();
+    for (const p of state.policy) {
+      const list = map.get(p.repo) ?? [];
+      list.push(p);
+      map.set(p.repo, list);
+    }
+    return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }, [state.policy]);
 
   const mostRecentGeminiId = useMemo(() => {
     let bestId: string | null = null;
@@ -683,9 +703,10 @@ function AccessView({
     setCreating(true);
     setCredError("");
     try {
-      const creds = await onCreateGemini(redirectUri.trim());
+      const creds = await onCreateGemini(redirectUri.trim(), newAlias.trim());
       setCredentials(creds);
       setRedirectUri("");
+      setNewAlias("");
     } catch (err) {
       setCredError(err instanceof Error ? err.message : "无法创建 Gemini 客户端。");
     } finally {
@@ -695,24 +716,182 @@ function AccessView({
 
   return (
     <div>
+      {/* 1. Centralized GitHub Repository Permissions */}
       <div className="panel">
         <div className="panel-head">
           <div>
-            <h2>客户端连接与 GitHub 权限</h2>
-            <p>每个活跃 Gemini 客户端的仓库权限直接内嵌在卡片中管理；按最近活跃时间排序，避免多客户端授权错位。</p>
+            <h2>GitHub 仓库权限（{state.policy.length}）</h2>
+            <p>按仓库集中管理所有接入客户端（Gemini / Dot）的只读与读写授权，未列出的仓库默认拒绝访问。</p>
           </div>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => setShowCreate(v => !v)}
-          >
-            {showCreate ? "收起签发面板" : "+ 接入新的 Gemini 客户端"}
-          </button>
+        </div>
+        <div className="panel-body">
+          {activeClients.length === 0 ? (
+            <div className="meta-time">请先在下方接入至少一个活跃客户端，再授予仓库权限。</div>
+          ) : (
+            <form
+              className="inline-form"
+              onSubmit={async e => {
+                e.preventDefault();
+                if (!effectivePolicyClient || !policyRepo.trim()) return;
+                await onSavePolicy(effectivePolicyClient, policyRepo.trim(), policyMode);
+                setPolicyRepo("");
+              }}
+            >
+              <select
+                className="select"
+                style={{ minWidth: 210 }}
+                value={effectivePolicyClient}
+                onChange={e => setPolicyClient(e.target.value)}
+              >
+                {activeClients.map(c => (
+                  <option key={c.id} value={c.id}>
+                    {clientDisplayLabel(c)}
+                  </option>
+                ))}
+              </select>
+              <input
+                className="input mono"
+                required
+                placeholder="输入仓库：owner/repo"
+                value={policyRepo}
+                onChange={e => setPolicyRepo(e.target.value)}
+              />
+              <select className="select" value={policyMode} onChange={e => setPolicyMode(e.target.value as PolicyMode)}>
+                <option value="read">只读</option>
+                <option value="write">读写</option>
+              </select>
+              <button className="btn btn-primary btn-sm" disabled={working}>
+                授予权限
+              </button>
+            </form>
+          )}
+
+          {policiesByRepo.length === 0 ? (
+            <div className="empty" style={{ padding: "20px 0 8px" }}>
+              当前尚未授予任何 GitHub 仓库权限。
+            </div>
+          ) : (
+            <div className="policy-list" style={{ marginTop: 14, gap: 12 }}>
+              {policiesByRepo.map(([repo, rows]) => (
+                <div
+                  key={repo}
+                  style={{
+                    border: "1px solid var(--border)",
+                    borderRadius: 10,
+                    padding: "12px 14px",
+                    background: "rgba(15, 23, 42, 0.35)"
+                  }}
+                >
+                  <div className="meta-left" style={{ marginBottom: 10 }}>
+                    <strong className="mono" style={{ fontSize: 13.5, color: "var(--text)" }}>
+                      {repo}
+                    </strong>
+                    <span className="badge badge-muted">{rows.length} 个客户端</span>
+                  </div>
+                  <div className="policy-list">
+                    {rows.map(row => {
+                      const client = clientById.get(row.client);
+                      return (
+                        <div key={`${row.repo}:${row.client}`} className="policy-row">
+                          <div className="meta-left">
+                            {client && (
+                              <span className={`badge ${client.role === "gemini" ? "badge-info" : "badge-ok"}`}>
+                                {client.role === "gemini" ? "Gemini" : "Dot"}
+                              </span>
+                            )}
+                            <span style={{ color: "var(--text)", fontWeight: 500 }}>
+                              {client?.alias?.trim() || shortId(row.client)}
+                            </span>
+                            <span className="mono meta-time">#{shortId(row.client)}</span>
+                            <span className={`badge ${row.mode === "write" ? "badge-warn" : "badge-ok"}`}>
+                              {row.mode === "write" ? "读写" : "只读"}
+                            </span>
+                          </div>
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={working}
+                              onClick={() => void onSavePolicy(row.client, row.repo, row.mode === "write" ? "read" : "write")}
+                            >
+                              改{row.mode === "write" ? "只读" : "读写"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              disabled={working}
+                              onClick={() => void onSavePolicy(row.client, row.repo, "none")}
+                            >
+                              移除
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 2. Connected Clients & Alias Management */}
+      <div className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2>已接入客户端（{activeClients.length}）</h2>
+            <p>支持为任意客户端设置易记别名，MCP 侧可通过 <code>whoami</code> 与任务详情感知别名，便于多实例区分。</p>
+          </div>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowDotGuide(v => !v)}
+            >
+              {showDotGuide ? "收起 Dot 接入" : "+ 接入 Dot"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => setShowCreate(v => !v)}
+            >
+              {showCreate ? "收起 Gemini 签发" : "+ 接入 Gemini"}
+            </button>
+          </div>
         </div>
 
+        {showDotGuide && (
+          <div className="panel-body" style={{ borderBottom: "1px solid var(--border)" }}>
+            <div className="block-label" style={{ marginBottom: 6 }}>Dot 接入方式（OAuth 动态注册）</div>
+            <div className="meta-left" style={{ marginBottom: 8 }}>
+              <span className="meta-time">MCP 端点：</span>
+              <CopyChip
+                value={`${window.location.origin}/mcp`}
+                label={`${window.location.origin}/mcp`}
+                onCopied={onCopied}
+              />
+            </div>
+            <p className="meta-time" style={{ margin: 0, lineHeight: 1.6 }}>
+              Dot 支持 OAuth 动态客户端注册：直接在 Dot 侧配置上方 MCP 地址，会自动跳转至本网关 <code>/authorize</code> 页面并提示输入 <code>DOT_PAIR_KEY</code> 完成配对；配对后即可在下方卡片中设置别名，并在上方统一管理 GitHub 仓库权限。
+            </p>
+          </div>
+        )}
+
         {(showCreate || credentials) && (
-          <div className="panel-body">
+          <div className="panel-body" style={{ borderBottom: "1px solid var(--border)" }}>
             <form onSubmit={e => void handleCreate(e)}>
+              <div className="field">
+                <label htmlFor="gemini-alias">客户端别名（可选，MCP 可感知）</label>
+                <input
+                  id="gemini-alias"
+                  className="input"
+                  maxLength={60}
+                  placeholder="例如：主力 Gemini / 工作电脑 Gemini"
+                  value={newAlias}
+                  onChange={e => setNewAlias(e.target.value)}
+                />
+              </div>
               <div className="field">
                 <label htmlFor="gemini-redirect">从 Gemini 自定义连接器复制的重定向 URI</label>
                 <div className="input-group">
@@ -791,7 +970,7 @@ function AccessView({
       </div>
 
       {activeClients.length === 0 ? (
-        <div className="panel" style={{ marginTop: 16 }}>
+        <div className="panel" style={{ marginTop: 12 }}>
           <div className="empty">暂无活跃的 OAuth 客户端。</div>
         </div>
       ) : (
@@ -800,11 +979,11 @@ function AccessView({
             <ClientCard
               key={c.id}
               client={c}
-              policies={policiesByClient.get(c.id) ?? []}
+              policyCount={policyCountByClient.get(c.id) ?? 0}
               lastSeenMs={lastSeenByClient.get(c.id) ?? null}
               isMostRecent={c.id === mostRecentGeminiId}
               working={working}
-              onSavePolicy={onSavePolicy}
+              onSaveAlias={onSaveAlias}
               onRevoke={onRevoke}
               onCopied={onCopied}
             />
@@ -816,30 +995,24 @@ function AccessView({
         <div className="panel" style={{ marginTop: 16 }}>
           <div className="panel-head">
             <h2>已撤销客户端（{revokedClients.length}）</h2>
-            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowRevoked(v => !v)}>
-              {showRevoked ? "收起" : "展开查看"}
+            <button type="button" className="btn btn-sm" onClick={() => setShowRevoked(v => !v)}>
+              {showRevoked ? "隐藏" : "展开查看"}
             </button>
           </div>
           {showRevoked && (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>角色</th>
-                    <th>客户端 ID</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {revokedClients.map(c => (
-                    <tr key={c.id}>
-                      <td>
-                        <span className="badge badge-muted">{c.role}</span>
-                      </td>
-                      <td className="mono">{c.id}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="panel-body">
+              <div className="policy-list">
+                {revokedClients.map(c => (
+                  <div key={c.id} className="policy-row">
+                    <div className="meta-left">
+                      <span className="badge badge-muted">{c.role}</span>
+                      {c.alias?.trim() && <span style={{ color: "var(--muted)" }}>{c.alias.trim()}</span>}
+                      <span className="mono">{c.id}</span>
+                    </div>
+                    <span className="badge badge-danger">已撤销</span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -1106,8 +1279,10 @@ function App() {
       const first = items[0];
       const updatedAt = Math.max(...items.map(i => i.updated || i.created));
       const artifactCount = items.reduce((sum, i) => sum + (artifactsByReq.get(i.id)?.length ?? 0), 0);
+      const explicitTitle = [...items].reverse().find(i => i.title?.trim())?.title?.trim();
       result.push({
         thread,
+        title: explicitTitle || firstLine(first.body),
         items,
         latest,
         first,
@@ -1153,9 +1328,15 @@ function App() {
   const activeSubs = state.subscriptions.filter(s => s.expires > Date.now());
   const nextSub = activeSubs[0];
 
-  async function handleCreateGemini(redirectUri: string): Promise<GeminiCredentials> {
+  const clientById = useMemo(() => {
+    const map = new Map<string, ClientRow>();
+    for (const c of state.clients) map.set(c.id, c);
+    return map;
+  }, [state.clients]);
+
+  async function handleCreateGemini(redirectUri: string, alias: string): Promise<GeminiCredentials> {
     const creds = await controllerRef.current!.runSessionAction(async ({ request, isCurrent, updateState, notify }) => {
-      const response = await request("gemini-client", { redirect_uri: redirectUri });
+      const response = await request("gemini-client", { redirect_uri: redirectUri, ...(alias ? { alias } : {}) });
       const parsed = (await response.json()) as GeminiCredentials;
       if (!isCurrent()) return undefined;
       updateState(curr =>
@@ -1164,7 +1345,7 @@ function App() {
               ...curr,
               clients: [
                 ...curr.clients.filter(c => c.id !== parsed.client_id),
-                { id: parsed.client_id, role: "gemini", revoked: 0 }
+                { id: parsed.client_id, role: "gemini", alias: parsed.alias ?? (alias || null), revoked: 0 }
               ]
             }
           : curr
@@ -1274,6 +1455,7 @@ function App() {
         {view === "workbench" && (
           <WorkbenchView
             threads={threads}
+            clientById={clientById}
             reportsByReq={reportsByReq}
             artifactsByReq={artifactsByReq}
             selectedThread={selectedThread}
@@ -1291,6 +1473,9 @@ function App() {
             state={state}
             working={working}
             onCreateGemini={handleCreateGemini}
+            onSaveAlias={(client, alias) =>
+              mutate("client/alias", { client, alias }, "POST", alias ? "已保存客户端别名" : "已清除客户端别名")
+            }
             onSavePolicy={(client, repo, mode) =>
               mutate("policy", { client, repo, mode }, "POST", mode === "none" ? "已移除仓库授权" : "已保存仓库授权")
             }

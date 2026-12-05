@@ -7,6 +7,7 @@ export type DeliveryState = "pending" | "sent" | "dead";
 export interface ClientRow {
   id: string;
   role: Role;
+  alias?: string | null;
   revoked: number;
 }
 
@@ -22,6 +23,7 @@ export interface RequestRow {
   thread: string;
   parent: string | null;
   kind: RequestKind;
+  title?: string | null;
   status: RequestStatus;
   created: number;
   updated: number;
@@ -71,10 +73,12 @@ export interface AdminState {
 export interface GeminiCredentials {
   client_id: string;
   client_secret: string;
+  alias?: string | null;
 }
 
 export interface ThreadGroup {
   thread: string;
+  title: string;
   items: RequestRow[];
   latest: RequestRow;
   first: RequestRow;
