@@ -12,7 +12,7 @@ let worker:Miniflare, dot:{id:string;access_token:string}, gem:{id:string;access
 let webhookStatus=204;
 const deliveries:{eventId:string; data:{request_id:string;thread:string;kind:string}}[]=[];
 const githubCalls:string[]=[];
-let sentPermission:unknown;
+let sentPermission:unknown, sentTree:unknown, onWebhook:(()=>Promise<void>)|undefined;
 const nonce=()=>randomUUID();
 const post=(value:unknown)=>({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(value)});
 const api=(path:string,value?:unknown,key=admin)=>worker.dispatchFetch(origin+"/admin/api/"+path,
@@ -103,6 +103,9 @@ beforeAll(async()=>{
         githubCalls.push(req.method+" "+url.pathname);
         if(url.pathname.endsWith("/installation"))return Response.json({id:7});
         if(url.pathname.endsWith("/access_tokens")){sentPermission=await req.json();return Response.json({token:"test-token"});}
+        if(url.pathname.includes("/git/ref/heads/")) return Response.json({object:{sha:"a".repeat(40)}});
+        if(url.pathname.includes("/git/commits")) return Response.json({tree:{sha:"b".repeat(40)},sha:"c".repeat(40)});
+        if(url.pathname.endsWith("/git/trees")){sentTree=await req.json();return Response.json({sha:"d".repeat(40)});}
         return Response.json({mock:true});
       }
       if(url.href!==callback) return new Response(null,{status:404});
@@ -113,11 +116,12 @@ beforeAll(async()=>{
       const event=JSON.parse(body);
       if(event.type==="verification") return Response.json({challenge:event.challenge});
       if(event.eventId!==id) return new Response(null,{status:400});
+      if(onWebhook){const hook=onWebhook;onWebhook=undefined;await hook();}
       deliveries.push(event);
       return new Response(null,{status:webhookStatus});
     }
   }]});
-  const sql=await readFile("migrations/0001.sql","utf8");
+  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8")].join("\n");
   const database=await db();
   await database.batch(sql.split(";").map(s=>s.trim()).filter(Boolean).map(s=>database.prepare(s)));
   dot=await connect("dot"); gem=await connect("gemini"); other=await connect("gemini");
@@ -327,6 +331,87 @@ describe("aglnk worker",()=>{
     expect((await api("policy",{client:gem.id,repo:"test/app",mode:"write"})).status).toBe(200);
     expect(await tool(gem.access_token,"github_create_branch",{repo:"test/app",branch:"aglnk/test",sha:"a".repeat(40)})).toEqual({mock:true});
     expect(sentPermission).toEqual({repositories:["app"],permissions:{contents:"write"}});
+    expect(await tool(gem.access_token,"github_write_file",{repo:"test/app",branch:"aglnk/test",path:".github",message:"blocked",text:"x"},true)).toContain("disabled");
+    expect(await tool(gem.access_token,"github_write_file",{repo:"test/app",branch:"aglnk/test",path:".github/workflows/ci.yml",message:"blocked",text:"x"},true)).toContain("disabled");
+    expect(await tool(gem.access_token,"github_write_file",{repo:"test/app",branch:"aglnk/test",path:".githubish",message:"allowed",text:"x"})).toEqual({mock:true});
+    expect(await tool(gem.access_token,"github_push_files",{repo:"test/app",branch:"aglnk/test",expected_sha:"a".repeat(40),message:"conflict",files:[{path:"a",text:"1"},{path:"a-b",text:"2"},{path:"a/c",text:"3"}]},true)).toContain("Duplicate");
+    expect(await tool(gem.access_token,"github_push_files",{repo:"test/app",branch:"aglnk/test",expected_sha:"a".repeat(40),message:"modes",files:[{path:"bin/run.sh",text:"#!/bin/sh",mode:"100755"},{path:"README.txt",text:"hi"}]})).toEqual({sha:"c".repeat(40),branch:"aglnk/test"});
+    expect(sentTree).toEqual({base_tree:"b".repeat(40),tree:[{path:"bin/run.sh",mode:"100755",type:"blob",content:"#!/bin/sh"},{path:"README.txt",mode:"100644",type:"blob",content:"hi"}]});
+    for(const badOrigin of ["https://wrong.example.test","null"]) {
+      const res=await worker.dispatchFetch(origin+"/admin/api/policy",{...post({client:gem.id,repo:"test/app",mode:"read"}),
+        headers:{"Content-Type":"application/json",Authorization:"Bearer "+admin,Origin:badOrigin}});
+      expect(res.status).toBe(403);
+    }
+    expect((await api("request/"+nonce()+"/fail",{reason:"missing"})).status).toBe(404);
+    const badJson=await worker.dispatchFetch(origin+"/admin/api/request/"+nonce()+"/fail",{method:"POST",
+      headers:{"Content-Type":"application/json",Authorization:"Bearer "+admin},body:"{bad"});
+    expect(badJson.status).toBe(400);
+    const stuck=await ask("task");
+    expect(await tool(dot.access_token,"claim_request",{id:stuck.id})).toMatchObject({claimed:true});
+    expect((await api("request/"+stuck.id+"/fail",{reason:"marked failed by admin"})).status).toBe(200);
+    expect(await tool(dot.access_token,"report_result",{id:stuck.id,status:"done",message:"late"},true)).toContain("already closed");
+    expect(await tool(gem.access_token,"get_result",{id:stuck.id})).toMatchObject({status:"failed",result:"marked failed by admin"});
+    expect((await api("request/"+stuck.id+"/fail",{reason:"again"})).status).toBe(409);
+    const completed=await ask("task");
+    expect(await tool(dot.access_token,"claim_request",{id:completed.id})).toMatchObject({claimed:true});
+    await tool(dot.access_token,"report_result",{id:completed.id,status:"done",message:"finished"});
+    expect((await api("request/"+completed.id+"/fail",{reason:"too late"})).status).toBe(409);
+    const database=await db();
+    await database.batch([
+      database.prepare("INSERT INTO subscriptions VALUES('sub_expired','dot','https://callback.example.test/events/agent','enc','',0,1)"),
+      database.prepare("INSERT INTO deliveries(subscription,request,attempts,next,state) VALUES('sub_expired',?,0,0,'pending')").bind(completed.id)
+    ]);
+    await drain();
+    expect(await database.prepare("SELECT 1 FROM subscriptions WHERE id='sub_expired'").first()).toBeNull();
+    expect(await database.prepare("SELECT 1 FROM deliveries WHERE subscription='sub_expired'").first()).toBeNull();
+    const rotThread=nonce();
+    const subRes=await (await subscribe(rotThread)).json() as {result:{id:string}};
+    onWebhook=async()=>{await database.prepare("UPDATE subscriptions SET secret='rotated' WHERE id=?").bind(subRes.result.id).run();};
+    const rotReq=await ask("discussion",{thread:rotThread});
+    await expect.poll(()=>deliveries.some(d=>d.data.request_id===rotReq.id)).toBe(true);
+    await drain();
+    expect(await database.prepare("SELECT state FROM deliveries WHERE subscription=? AND request=?").bind(subRes.result.id,rotReq.id).first("state")).toBe("pending");
+    const badLogin=await worker.dispatchFetch(origin+"/admin/api/login",{...post({key:"wrong"}),headers:{"Content-Type":"application/json",Origin:origin}});
+    expect(badLogin.status).toBe(401);
+    const loginRes=await worker.dispatchFetch(origin+"/admin/api/login",{...post({key:admin}),headers:{"Content-Type":"application/json",Origin:origin}});
+    expect(loginRes.status).toBe(200);
+    const setCookie=loginRes.headers.get("Set-Cookie")??"";
+    expect(setCookie).toContain("aglnk_admin=");expect(setCookie).toContain("HttpOnly");expect(setCookie).toContain("SameSite=Strict");expect(setCookie).toContain("Max-Age=2592000");expect(setCookie).toContain("Secure");
+    const adminCookie=setCookie.split(";")[0];
+    const adminToken=adminCookie.slice("aglnk_admin=".length);
+    const sessionHash=createHash("sha256").update(adminToken).digest("base64url");
+    const stateRes=await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie}});
+    expect(stateRes.status).toBe(200);
+    expect(stateRes.headers.get("Set-Cookie")).toBeNull();
+    expect(await stateRes.json()).toMatchObject({reports:expect.any(Array),requests:expect.arrayContaining([expect.objectContaining({client:gem.id,updated:expect.any(Number)})])});
+    expect((await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie+"x"}})).status).toBe(401);
+    expect((await worker.dispatchFetch(origin+"/admin/api/policy",{...post({client:gem.id,repo:"test/app",mode:"read"}),headers:{"Content-Type":"application/json",Cookie:adminCookie}})).status).toBe(403);
+    expect((await worker.dispatchFetch(origin+"/admin/api/policy",{...post({client:gem.id,repo:"test/app",mode:"read"}),headers:{"Content-Type":"application/json",Cookie:adminCookie,Origin:"https://wrong.example.test"}})).status).toBe(403);
+    expect((await worker.dispatchFetch(origin+"/admin/api/policy",{...post({client:gem.id,repo:"test/app",mode:"read"}),headers:{"Content-Type":"application/json",Cookie:adminCookie,Origin:origin}})).status).toBe(200);
+    const nowSec=Math.floor(Date.now()/1000);
+    await database.prepare("UPDATE admin_sessions SET exp=?,abs_exp=? WHERE hash=?").bind(nowSec+28*86400,nowSec+60*86400,sessionHash).run();
+    const renewed=await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie}});
+    expect(renewed.status).toBe(200);
+    expect(renewed.headers.get("Set-Cookie")).toContain("aglnk_admin="+adminToken);
+    const afterRenew=await database.prepare("SELECT exp,revoked FROM admin_sessions WHERE hash=?").bind(sessionHash).first<{exp:number;revoked:number|null}>();
+    expect(afterRenew).not.toBeNull();
+    expect(afterRenew!.exp).toBeGreaterThan(nowSec+29*86400);
+    await database.prepare("UPDATE admin_sessions SET exp=?,abs_exp=? WHERE hash=?").bind(nowSec+1000,nowSec-10,sessionHash).run();
+    expect((await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie}})).status).toBe(401);
+    const login2=await worker.dispatchFetch(origin+"/admin/api/login",{...post({key:admin}),headers:{"Content-Type":"application/json",Origin:origin}});
+    const cookie2=(login2.headers.get("Set-Cookie")??"").split(";")[0];
+    const token2=cookie2.slice("aglnk_admin=".length);
+    const hash2=createHash("sha256").update(token2).digest("base64url");
+    await database.prepare("UPDATE admin_sessions SET exp=? WHERE hash=?").bind(nowSec+28*86400,hash2).run();
+    const logoutRes=await worker.dispatchFetch(origin+"/admin/api/logout",{method:"POST",headers:{Origin:origin,Cookie:cookie2}});
+    expect(logoutRes.status).toBe(200);expect(logoutRes.headers.get("Set-Cookie")).toContain("Max-Age=0");
+    const replayAfterLogout=await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:cookie2}});
+    expect(replayAfterLogout.status).toBe(401);
+    expect(replayAfterLogout.headers.get("Set-Cookie")).toBeNull();
+    const revokedRow=await database.prepare("SELECT exp,revoked FROM admin_sessions WHERE hash=?").bind(hash2).first<{exp:number;revoked:number|null}>();
+    expect(revokedRow).not.toBeNull();
+    expect(revokedRow!.revoked).not.toBeNull();
+    expect(revokedRow!.exp).toBe(nowSec+28*86400);
     expect((await api("revoke",{client:gem.id})).status).toBe(200);
     expect((await rpc(gem.access_token,"tools/list")).status).toBe(403);
   });

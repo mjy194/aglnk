@@ -1,7 +1,7 @@
 import {OAuthProvider, getOAuthApi, type OAuthProviderOptions} from "@cloudflare/workers-oauth-provider";
 import {Hono} from "hono";
 import {z} from "zod";
-import {appName,type Env,type Principal,equal,stmt,revoked} from "./model";
+import {appName,type Env,type Principal,b64,enc,equal,now,stmt,revoked} from "./model";
 import {mcp,bounded} from "./mcp";
 import {flush} from "./events";
 import {transfer} from "./artifacts";
@@ -75,10 +75,94 @@ app.post("/authorize",async c=>{
   } catch {return c.text("Invalid or expired consent",400,privateHeaders);}
 });
 
-app.use("/admin/api/*",async(c,next)=>{
-  const key=c.req.header("Authorization")??"";
-  if(!strong(c.env.ADMIN_KEY)||key.length>300||!await equal(key,"Bearer "+c.env.ADMIN_KEY))
+const adminCookieName="aglnk_admin", adminSessionTTL=30*86400, adminMaxLifetime=90*86400, adminSlidingWindow=86400;
+type AdminSessionRow={key_hash:string;exp:number;abs_exp:number;revoked:number|null};
+const sha256Url=async(s:string)=>b64(new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encode(s)))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+function adminCookieHeader(req:Request,value:string,maxAge:number) {
+  const secure=new URL(req.url).protocol==="https:"?"; Secure":"";
+  return `${adminCookieName}=${value}; Path=/admin/api; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`;
+}
+function readAdminToken(req:Request):string|null {
+  const header=req.headers.get("Cookie");
+  if(!header) return null;
+  const part=header.split(";").map(s=>s.trim()).find(s=>s.startsWith(adminCookieName+"="));
+  if(!part) return null;
+  const token=part.slice(adminCookieName.length+1);
+  return /^[0-9a-f]{64}$/.test(token)?token:null;
+}
+async function createAdminSession(env:Env,req:Request,adminKey:string) {
+  const token=Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,"0")).join("");
+  const t=Math.floor(now()/1000);
+  const hash=await sha256Url(token);
+  const keyHash=await sha256Url("aglnk-admin-key:"+adminKey);
+  await env.DB.batch([
+    stmt(env,"DELETE FROM admin_sessions WHERE exp<=? OR abs_exp<=? OR (revoked IS NOT NULL AND revoked<=?)",t,t,t-3600),
+    stmt(env,"INSERT INTO admin_sessions(hash,key_hash,exp,abs_exp,revoked) VALUES(?,?,?,?,NULL)",hash,keyHash,t+adminSessionTTL,t+adminMaxLifetime)
+  ]);
+  return adminCookieHeader(req,token,adminSessionTTL);
+}
+async function revokeAdminToken(env:Env,token:string) {
+  const hash=await sha256Url(token);
+  await stmt(env,"UPDATE admin_sessions SET revoked=? WHERE hash=? AND revoked IS NULL",Math.floor(now()/1000),hash).run();
+}
+async function verifyAdminSession(env:Env,req:Request,adminKey:string):Promise<{hash:string;token:string;exp:number;absExp:number}|null> {
+  const token=readAdminToken(req);
+  if(!token) return null;
+  const hash=await sha256Url(token);
+  const row=await stmt(env,"SELECT key_hash,exp,abs_exp,revoked FROM admin_sessions WHERE hash=?",hash).first<AdminSessionRow>();
+  if(!row) return null;
+  const t=Math.floor(now()/1000);
+  if(row.revoked!==null||row.exp<=t||row.abs_exp<=t) return null;
+  if(!await equal(row.key_hash,await sha256Url("aglnk-admin-key:"+adminKey))) {
+    await stmt(env,"UPDATE admin_sessions SET revoked=? WHERE hash=? AND revoked IS NULL",t,hash).run();
+    return null;
+  }
+  return {hash,token,exp:row.exp,absExp:row.abs_exp};
+}
+app.post("/admin/api/login",async c=>{
+  if(!originMatches(c.req.raw)) return c.text("Origin mismatch",403,privateHeaders);
+  const parsed=z.object({key:z.string().min(1).max(300)}).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success||!strong(c.env.ADMIN_KEY)||!await equal(parsed.data.key,c.env.ADMIN_KEY))
     return c.text("Unauthorized",401,privateHeaders);
+  const oldToken=readAdminToken(c.req.raw);
+  if(oldToken) await revokeAdminToken(c.env,oldToken);
+  return c.json({ok:true},200,{...privateHeaders,"Set-Cookie":await createAdminSession(c.env,c.req.raw,c.env.ADMIN_KEY)});
+});
+app.post("/admin/api/logout",async c=>{
+  if(!originMatches(c.req.raw)) return c.text("Origin mismatch",403,privateHeaders);
+  const token=readAdminToken(c.req.raw);
+  if(token) await revokeAdminToken(c.env,token);
+  return c.json({ok:true},200,{...privateHeaders,"Set-Cookie":adminCookieHeader(c.req.raw,"",0)});
+});
+app.use("/admin/api/*",async(c,next)=>{
+  if(c.req.path==="/admin/api/login"||c.req.path==="/admin/api/logout") {await next();return;}
+  const reqOrigin=c.req.header("Origin");
+  if(reqOrigin!==undefined && reqOrigin!==new URL(c.req.url).origin)
+    return c.text("Origin mismatch",403,privateHeaders);
+  if(!strong(c.env.ADMIN_KEY)) return c.text("Unauthorized",401,privateHeaders);
+  const auth=c.req.header("Authorization")??"";
+  const bearerOk=auth.length<=300 && await equal(auth,"Bearer "+c.env.ADMIN_KEY);
+  if(!bearerOk) {
+    const session=await verifyAdminSession(c.env,c.req.raw,c.env.ADMIN_KEY);
+    if(!session) return c.text("Unauthorized",401,privateHeaders);
+    if(c.req.method!=="GET" && c.req.method!=="HEAD" && !originMatches(c.req.raw))
+      return c.text("Origin mismatch",403,privateHeaders);
+    const t=Math.floor(now()/1000);
+    if((c.req.method==="GET"||c.req.method==="HEAD") && session.exp-t<adminSessionTTL-adminSlidingWindow) {
+      const nextExp=Math.min(session.absExp,t+adminSessionTTL);
+      if(nextExp>session.exp) {
+        const renewed=await stmt(c.env,
+          "UPDATE admin_sessions SET exp=? WHERE hash=? AND revoked IS NULL AND exp=? AND exp>? AND abs_exp>? RETURNING exp",
+          nextExp,session.hash,session.exp,t,t).first<{exp:number}>();
+        if(renewed) {
+          c.header("Set-Cookie",adminCookieHeader(c.req.raw,session.token,Math.max(60,renewed.exp-t)));
+        } else {
+          const current=await stmt(c.env,"SELECT revoked FROM admin_sessions WHERE hash=?",session.hash).first<{revoked:number|null}>();
+          if(!current||current.revoked!==null) return c.text("Unauthorized",401,privateHeaders);
+        }
+      }
+    }
+  }
   c.header("Cache-Control","no-store");
   c.header("X-Content-Type-Options","nosniff");
   await next();
@@ -88,13 +172,14 @@ app.get("/admin/api/state",async c=>{
   const rows=await c.env.DB.batch([
     c.env.DB.prepare("SELECT id,role,EXISTS(SELECT 1 FROM revoked WHERE client=id) revoked FROM clients"),
     c.env.DB.prepare("SELECT * FROM policy"),
-    c.env.DB.prepare("SELECT id,thread,kind,status,created,body,result FROM requests ORDER BY created DESC LIMIT 50"),
+    c.env.DB.prepare("SELECT id,client,thread,parent,kind,status,created,updated,body,result FROM requests ORDER BY created DESC, id DESC LIMIT 50"),
+    c.env.DB.prepare("SELECT id,request,report_key,body,created FROM reports WHERE request IN (SELECT id FROM requests ORDER BY created DESC, id DESC LIMIT 50) ORDER BY created DESC, rowid DESC LIMIT 200"),
     c.env.DB.prepare("SELECT id,owner,thread,expires FROM subscriptions ORDER BY expires DESC LIMIT 50"),
     c.env.DB.prepare("SELECT * FROM artifacts ORDER BY created DESC LIMIT 50"),
     c.env.DB.prepare("SELECT state,COUNT(*) count FROM deliveries GROUP BY state")
   ]);
-  const [clients,policy,requests,subscriptions,artifacts,deliveries]=rows.map(r=>r.results);
-  return c.json({clients,policy,requests,subscriptions,artifacts,deliveries});
+  const [clients,policy,requests,reports,subscriptions,artifacts,deliveries]=rows.map(r=>r.results);
+  return c.json({clients,policy,requests,reports,subscriptions,artifacts,deliveries});
 });
 async function input(req:Request) {try{return JSON.parse(await bounded(req,8192));}catch{return null;}}
 const geminiRedirect=z.string().trim().max(2048).refine(uri=>{
@@ -146,6 +231,25 @@ app.get("/admin/api/artifact/:id",async c=>{
   if(!file||!row) return c.text("Not found",404);
   return new Response(file.body,{headers:{...privateHeaders,"Content-Type":"application/octet-stream",
     "Content-Disposition":"attachment; filename*=UTF-8''"+encodeURIComponent(row.name).replace(/'/g,"%27")}});
+});
+app.post("/admin/api/request/:id/fail",async c=>{
+  const id=uuid.safeParse(c.req.param("id"));
+  if(!id.success) return c.text("Invalid request",400,privateHeaders);
+  let raw:string;
+  try {raw=await bounded(c.req.raw,8192);} catch {return c.text("Body too large",413,privateHeaders);}
+  let body:unknown={};
+  if(raw.trim()) {
+    try {body=JSON.parse(raw);} catch {return c.text("Invalid JSON",400,privateHeaders);}
+  }
+  const parsed=z.object({reason:z.string().trim().min(1).max(500).optional()}).strict().safeParse(body);
+  if(!parsed.success) return c.text("Invalid reason",400,privateHeaders);
+  const updated=await stmt(c.env,"UPDATE requests SET status='failed',result=?,updated=? WHERE id=? AND status IN ('queued','running') RETURNING id",
+    parsed.data.reason??"Marked failed by admin",now(),id.data).first();
+  if(!updated) {
+    const exists=await stmt(c.env,"SELECT 1 FROM requests WHERE id=?",id.data).first();
+    return c.text(exists?"Request is already closed":"Request not found",exists?409:404,privateHeaders);
+  }
+  return c.json({ok:true},200,privateHeaders);
 });
 app.delete("/admin/api/artifact/:id",async c=>{
   const id=uuid.safeParse(c.req.param("id"));

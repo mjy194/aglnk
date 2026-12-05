@@ -63,7 +63,7 @@ export async function mcp(req:Request,env:Env,ctx:ExecutionContext,p:Principal) 
     return rpc(msg.id,{resultType:"complete",supportedVersions:[modernProtocol],capabilities:{tools:{},...capabilities},
       _meta:{"io.modelcontextprotocol/serverInfo":serverInfo},...privateCache});
   }
-  if(msg.method.startsWith("events/") || msg.method.startsWith("events.")) {
+  if(msg.method.startsWith("events/")) {
     if(msg.id===undefined) return new Response(null,{status:202});
     try {
       const result=await eventMethod(env,p,msg.method,msg.params);

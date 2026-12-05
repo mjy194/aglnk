@@ -78,7 +78,7 @@ export async function eventMethod(env:Env,p:Principal,method:string,params:unkno
   } catch {
     throw new Problem(-32015,"Callback verification failed","challenge_failed");
   }
-  const t=now(), expiry=t+Math.min(a.ttlMs ?? 86_400_000,604_800_000);
+  const t=now(), expiry=t+Math.max(60_000,Math.min(a.ttlMs ?? 86_400_000,604_800_000));
   await stmt(env,`INSERT INTO subscriptions VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
     secret=excluded.secret,since=CASE WHEN subscriptions.expires>? THEN subscriptions.since ELSE excluded.since END,expires=excluded.expires`,
     id,p.client,url,sealed,thread,t,expiry,t).run();
@@ -88,6 +88,7 @@ export async function eventMethod(env:Env,p:Principal,method:string,params:unkno
 export async function flush(env:Env) {
   const t=now();
   await stmt(env,"DELETE FROM transfer_links WHERE expiry<=?",t).run();
+  await stmt(env,"DELETE FROM subscriptions WHERE expires<=?",t).run();
   await stmt(env,"UPDATE deliveries SET state='dead' WHERE state='pending' AND next<=? AND attempts>=6",t).run();
   await stmt(env,`INSERT OR IGNORE INTO deliveries(subscription,request,next,state)
     SELECT s.id,r.id,?,'pending' FROM requests r JOIN subscriptions s
@@ -95,15 +96,19 @@ export async function flush(env:Env) {
     WHERE (r.status='queued' OR (r.status='running' AND s.since<=r.ready))
     AND NOT EXISTS(SELECT 1 FROM revoked WHERE client=s.owner OR client=r.client)
     AND NOT EXISTS(SELECT 1 FROM deliveries WHERE subscription=s.id AND request=r.id)
-    LIMIT 50`,t,t).run();
+    ORDER BY r.ready ASC, r.id ASC, s.id ASC LIMIT 50`,t,t).run();
   const rows=await stmt(env,`SELECT d.subscription,d.request,d.attempts,s.url,s.secret,r.thread,r.kind,r.ready
     FROM deliveries d JOIN subscriptions s ON s.id=d.subscription JOIN requests r ON r.id=d.request
     WHERE d.state='pending' AND d.next<=? AND s.expires>? AND r.status IN ('queued','running')
-    AND NOT EXISTS(SELECT 1 FROM revoked WHERE client=s.owner OR client=r.client) LIMIT 8`,t,t)
+    AND NOT EXISTS(SELECT 1 FROM revoked WHERE client=s.owner OR client=r.client)
+    ORDER BY d.next ASC, r.ready ASC, d.subscription ASC, d.request ASC LIMIT 8`,t,t)
     .all<{subscription:string;request:string;attempts:number;url:string;secret:string;thread:string;kind:string;ready:number}>();
   await Promise.all(rows.results.map(async r=>{
+    // Each subscribe/renew seals with a fresh 96-bit IV, so s.secret uniquely versions the subscription snapshot.
     const claimed=await stmt(env,`UPDATE deliveries SET next=?,attempts=attempts+1 WHERE subscription=? AND request=?
-      AND state='pending' AND next<=? AND attempts=?`,t+30000,r.subscription,r.request,t,r.attempts).run();
+      AND state='pending' AND next<=? AND attempts=?
+      AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND secret=? AND expires>?)`,
+      t+30000,r.subscription,r.request,t,r.attempts,r.subscription,r.secret,t).run();
     if (!claimed.meta.changes) return;
     const eventId="evt_"+r.request;
     let status=503;
@@ -115,7 +120,8 @@ export async function flush(env:Env) {
     } catch { /* retried by scheduler */ }
     const transient=[408,425,429].includes(status)||status>=500;
     const done=status>=200&&status<300, terminal=!transient||r.attempts>=5;
-    await stmt(env,"UPDATE deliveries SET state=?,next=? WHERE subscription=? AND request=? AND attempts=?",
-      done?"sent":terminal?"dead":"pending",now()+Math.min(3600000,30000*2**r.attempts),r.subscription,r.request,r.attempts+1).run();
+    await stmt(env,`UPDATE deliveries SET state=?,next=? WHERE subscription=? AND request=? AND attempts=?
+      AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND secret=?)`,
+      done?"sent":terminal?"dead":"pending",now()+Math.min(3600000,30000*2**r.attempts),r.subscription,r.request,r.attempts+1,r.subscription,r.secret).run();
   }));
 }

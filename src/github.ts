@@ -5,6 +5,15 @@ const repoSchema=z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/).max(150).r
 const ref=z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/).max(128).refine(s=>!s.includes("..")&&!s.includes("//")&&!s.endsWith("/"));
 const branch=ref.refine(s=>s.startsWith("aglnk/")&&s.length>6);
 const path=z.string().max(500).refine(s=>s.split("/").every(x=>!!x&&x!=="."&&x!==".."&&!/[\\\x00-\x1f]/.test(x)));
+const allowedPath=(p:string)=>!/^\.github(\/|$)/i.test(p);
+function hasPathConflict(paths:string[]) {
+  const seen=new Set(paths);
+  if(seen.size!==paths.length) return true;
+  for(const p of paths) {
+    for(let i=p.indexOf("/");i!==-1;i=p.indexOf("/",i+1)) if(seen.has(p.slice(0,i))) return true;
+  }
+  return false;
+}
 const sha=z.string().regex(/^[0-9a-f]{40}$/);
 const title=z.string().min(1).max(200);
 export const githubTools=[
@@ -18,8 +27,8 @@ export const githubTools=[
   ["github_create_branch","Create an aglnk/ branch from an exact SHA.",z.object({repo:repoSchema,branch,sha}),true],
   ["github_write_file","Create or update a single file on an aglnk/ branch (supply its previous blob SHA when updating).",
     z.object({repo:repoSchema,branch,path,blob_sha:sha.optional(),message:title,text:z.string().max(40000)}),true],
-  ["github_push_files","Atomically commit up to 12 small text files on an aglnk/ branch. Reject if the expected branch head changed.",
-    z.object({repo:repoSchema,branch,expected_sha:sha,message:title,files:z.array(z.object({path,text:z.string().max(20000)})).min(1).max(12)}),true],
+  ["github_push_files","Atomically commit up to 12 small text files on an aglnk/ branch (defaults to mode 100644; pass 100755 to preserve executable scripts). Reject if the expected branch head changed.",
+    z.object({repo:repoSchema,branch,expected_sha:sha,message:title,files:z.array(z.object({path,text:z.string().max(20000),mode:z.enum(["100644","100755"]).optional()})).min(1).max(12)}),true],
   ["github_create_pr","Open a pull request from an aglnk/ branch in this repository.",
     z.object({repo:repoSchema,branch,base:ref,title,body:z.string().max(5000)}),true],
   ["github_list_issues","List the first 30 open issues.",z.object({repo:repoSchema}),false],
@@ -61,7 +70,7 @@ async function token(env:Env,repo:string,write:boolean,area:"contents"|"pull_req
   const t=Math.floor(Date.now()/1000);
   const jwt=base64url(enc.encode(JSON.stringify({alg:"RS256",typ:"JWT"})))+"."+base64url(enc.encode(JSON.stringify({iat:t-60,exp:t+480,iss:env.GITHUB_APP_ID})));
   const signed=jwt+"."+base64url(new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5",key,enc.encode(jwt))));
-  // Bind to repository ID rather than an ambiguous short name; verify installation ownership first.
+  // Verify installation ownership before requesting a single-repository token.
   const app=await githubRequest("/repos/"+repo+"/installation",signed) as {id:number};
   if(String(app.id)!==env.GITHUB_INSTALLATION_ID) throw new Problem(-32020,"Repository is not in the configured installation");
   const data=await githubRequest("/app/installations/"+env.GITHUB_INSTALLATION_ID+"/access_tokens",signed,{
@@ -91,12 +100,12 @@ export async function githubCall(env:Env,p:Principal,key:string,a:Record<string,
     case "github_get_pr_diff":return get("/pulls/"+str("number"),{headers:{"Accept":"application/vnd.github.diff"}});
     case "github_create_branch":return send("/git/refs",{ref:"refs/heads/"+str("branch"),sha:a.sha});
     case "github_write_file": {
-      if(/^\.github\//i.test(str("path"))) throw new Problem(-32003,"Workflow and GitHub configuration changes are disabled");
+      if(!allowedPath(str("path"))) throw new Problem(-32003,"Workflow and GitHub configuration changes are disabled");
       return send("/contents/"+filepath(),{branch:a.branch,message:a.message,sha:a.blob_sha,content:b64(enc.encode(str("text")))},"PUT");
     }
     case "github_push_files": {
-      const files=a.files as {path:string;text:string}[];
-      if(new Set(files.map(f=>f.path)).size!==files.length || files.some(f=>/^\.github\//i.test(f.path))
+      const files=a.files as {path:string;text:string;mode?:"100644"|"100755"}[];
+      if(hasPathConflict(files.map(f=>f.path)) || files.some(f=>!allowedPath(f.path))
         || files.reduce((total,f)=>total+enc.encode(f.text).length,0)>64000)
         throw new Problem(-32602,"Duplicate paths, disallowed paths or batch above 64 KiB");
       const branchPath=str("branch").split("/").map(encodeURIComponent).join("/");
@@ -104,7 +113,7 @@ export async function githubCall(env:Env,p:Principal,key:string,a:Record<string,
       if(head.object.sha!==a.expected_sha) throw new Problem(-32009,"Branch head changed; fetch before retrying");
       const base=await get("/git/commits/"+str("expected_sha")) as {tree:{sha:string}};
       const tree=await send("/git/trees",{base_tree:base.tree.sha,
-        tree:files.map(f=>({path:f.path,mode:"100644",type:"blob",content:f.text}))}) as {sha:string};
+        tree:files.map(f=>({path:f.path,mode:f.mode??"100644",type:"blob",content:f.text}))}) as {sha:string};
       const commit=await send("/git/commits",{tree:tree.sha,parents:[head.object.sha],message:a.message}) as {sha:string};
       await send("/git/refs/heads/"+branchPath,{sha:commit.sha,force:false},"PATCH");
       return {sha:commit.sha,branch:a.branch};

@@ -32,7 +32,7 @@ export async function result(env:Env,p:Principal,id:string,full:boolean,waitSeco
     if(!current) throw new Problem(-32004,"Request not found");
     state=current;
   }
-  const progress = (await stmt(env,"SELECT report_key,body,created FROM reports WHERE request=? ORDER BY created DESC LIMIT 20",id).all()).results;
+  const progress = (await stmt(env,"SELECT report_key,body,created FROM reports WHERE request=? ORDER BY created DESC, rowid DESC LIMIT 20",id).all()).results;
   const artifacts = (await stmt(env,"SELECT id,name,git_sha,bytes FROM artifacts WHERE request=? ORDER BY created DESC LIMIT 50",id).all()).results;
   return {id:r.id,thread:r.thread,parent:r.parent,kind:r.kind,status:state.status,
     ...(full ? {message:r.body} : {}),result:state.result,progress,artifacts,
