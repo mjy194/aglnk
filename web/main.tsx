@@ -1295,6 +1295,12 @@ function App() {
     return result.sort((a, b) => b.updatedAt - a.updatedAt);
   }, [state, artifactsByReq]);
 
+  const clientById = useMemo(() => {
+    const map = new Map<string, ClientRow>();
+    for (const c of state?.clients ?? []) map.set(c.id, c);
+    return map;
+  }, [state?.clients]);
+
   if (booting) {
     return (
       <div className="unlock-wrap">
@@ -1327,12 +1333,6 @@ function App() {
   const deadDeliveries = state.deliveries.find(d => d.state === "dead")?.count ?? 0;
   const activeSubs = state.subscriptions.filter(s => s.expires > Date.now());
   const nextSub = activeSubs[0];
-
-  const clientById = useMemo(() => {
-    const map = new Map<string, ClientRow>();
-    for (const c of state.clients) map.set(c.id, c);
-    return map;
-  }, [state.clients]);
 
   async function handleCreateGemini(redirectUri: string, alias: string): Promise<GeminiCredentials> {
     const creds = await controllerRef.current!.runSessionAction(async ({ request, isCurrent, updateState, notify }) => {
