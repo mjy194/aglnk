@@ -126,10 +126,8 @@ export async function mcp(req:Request,env:Env,ctx:ExecutionContext,p:Principal) 
     z.object({request_id:id,name:z.string().min(1).max(150).regex(/^[^/\\\x00-\x1f]+$/),
       git_sha:z.string().regex(/^[0-9a-f]{40}$/).optional(),bytes:z.number().int().min(1).max(maxTransfer)}),false,
     a=>transferLink(env,p,{mode:"put",...a}));
-  if(p.role==="gemini") {
-    for(const [name,description,schema,write] of githubTools)
-      register(name,description,schema,!write,a=>githubCall(env,p,name,a,write));
-  }
+  for(const [name,description,schema,write] of githubTools)
+    register(name,description,schema,!write,a=>githubCall(env,p,name,a,write));
   const transport=new WebStandardStreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
   await server.connect(transport);
   try {

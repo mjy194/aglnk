@@ -138,6 +138,9 @@ describe("aglnk worker",()=>{
     expect((await create(redirect,admin,"https://wrong.example.test")).status).toBe(403);
     expect((await create("https://oauth-redirect.googleusercontent.com.evil.test/r/test")).status).toBe(400);
 
+    const invalidAlias=await create(redirect,admin,origin,"bad\nalias");
+    expect(invalidAlias.status).toBe(400);
+    expect(await invalidAlias.text()).toContain("别名格式无效");
     const created=await create();
     expect(created.status).toBe(201);
     expect(created.headers.get("Cache-Control")).toBe("no-store");
@@ -333,6 +336,14 @@ describe("aglnk worker",()=>{
     expect(githubCalls).toHaveLength(0);
     expect((await api("policy",{client:gem.id,repo:"test/app",mode:"read"})).status).toBe(200);
     expect(await tool(gem.access_token,"github_get_file",{repo:"test/app",path:"src/index.ts"})).toEqual({mock:true});
+    expect(await tool(dot.access_token,"github_get_file",{repo:"test/app",path:"src/index.ts"},true)).toBe("GitHub operation not authorized");
+    expect((await api("policy",{client:dot.id,repo:"test/app",mode:"read"})).status).toBe(200);
+    expect(await tool(dot.access_token,"github_get_file",{repo:"test/app",path:"src/index.ts"})).toEqual({mock:true});
+    const dotReadCalls=githubCalls.length;
+    expect(await tool(dot.access_token,"github_create_branch",{repo:"test/app",branch:"aglnk/test",sha:"a".repeat(40)},true)).toBe("GitHub operation not authorized");
+    expect((await api("policy",{client:dot.id,repo:"test/app",mode:"none"})).status).toBe(200);
+    expect(await tool(dot.access_token,"github_get_file",{repo:"test/app",path:"src/index.ts"},true)).toBe("GitHub operation not authorized");
+    expect(githubCalls).toHaveLength(dotReadCalls);
     expect(sentPermission).toEqual({repositories:["app"],permissions:{contents:"read"}});
     expect(await tool(gem.access_token,"github_create_branch",{repo:"test/app",branch:"aglnk/test",sha:"a".repeat(40)},true)).toBe("GitHub operation not authorized");
     expect((await api("policy",{client:gem.id,repo:"test/app",mode:"write"})).status).toBe(200);

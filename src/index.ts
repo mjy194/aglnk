@@ -191,8 +191,11 @@ const geminiRedirect=z.string().trim().max(2048).refine(uri=>{
 const clientAliasSchema=z.string().trim().max(60).refine(s=>s.length===0||/^[^\r\n\x00-\x1f]+$/.test(s));
 app.post("/admin/api/gemini-client",async c=>{
   if(!originMatches(c.req.raw)) return c.text("请求来源与管理台地址不匹配。",403,privateHeaders);
-  const parsed=z.object({redirect_uri:geminiRedirect,alias:clientAliasSchema.optional()}).safeParse(await input(c.req.raw));
-  if(!parsed.success) return c.text("请填写从 Gemini 复制的完整重定向 URI。",400,privateHeaders);
+  const parsed=z.object({redirect_uri:geminiRedirect,alias:clientAliasSchema.optional()}).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success) {
+    const aliasBad=parsed.error.issues.some(i=>i.path[0]==="alias");
+    return c.text(aliasBad?"别名格式无效（需单行且不超过 60 字）。":"请填写从 Gemini 复制的完整重定向 URI。",400,privateHeaders);
+  }
 
   const alias=parsed.data.alias||null;
   const oauth=getOAuthApi(oauthOptions(c.env),c.env);
@@ -220,7 +223,7 @@ app.post("/admin/api/policy",async c=>{
   if(!a.success) return c.text("Invalid access rule",400);
   const {client,repo,mode}=a.data;
   const r=await stmt(c.env,"SELECT role FROM clients WHERE id=?",client).first<{role:string}>();
-  if(r?.role!=="gemini" || await revoked(c.env,client)) return c.text("Active Gemini client required",400);
+  if(!r || await revoked(c.env,client)) return c.text("Active client required",400);
   if(mode==="none") await stmt(c.env,"DELETE FROM policy WHERE client=? AND repo=?",client,repo.toLowerCase()).run();
   else await stmt(c.env,"INSERT INTO policy VALUES(?,?,?) ON CONFLICT(client,repo) DO UPDATE SET mode=excluded.mode",client,repo.toLowerCase(),mode).run();
   return c.json({ok:true});
