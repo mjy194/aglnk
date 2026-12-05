@@ -121,7 +121,7 @@ beforeAll(async()=>{
       return new Response(null,{status:webhookStatus});
     }
   }]});
-  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8")].join("\n");
+  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8"),await readFile("migrations/0006_repos.sql","utf8")].join("\n");
   const database=await db();
   await database.batch(sql.split(";").map(s=>s.trim()).filter(Boolean).map(s=>database.prepare(s)));
   dot=await connect("dot"); gem=await connect("gemini"); other=await connect("gemini");
@@ -397,6 +397,18 @@ describe("aglnk worker",()=>{
     expect((await api("client/alias",{client:gem.id,alias:"  Main Gemini  "})).status).toBe(200);
     expect((await api("client/alias",{client:dot.id,alias:"Build Dot"})).status).toBe(200);
     expect((await api("client/alias",{client:"missing-client",alias:"Nope"})).status).toBe(404);
+    expect((await api("repos",{repo:"Owner/Demo",description:"  Main repo  "})).status).toBe(201);
+    expect((await api("repos",{repo:"owner/demo"})).status).toBe(409);
+    expect((await api("repos/update",{repo:"owner/demo",description:"Updated desc"})).status).toBe(200);
+    expect((await api("repos/update",{repo:"owner/missing",description:"x"})).status).toBe(404);
+    expect((await api("policy",{client:dot.id,repo:"owner/demo",mode:"write"})).status).toBe(200);
+    const repoState=await (await api("state")).json() as {repos:{repo:string;description:string|null}[];policy:{client:string;repo:string;mode:string}[]};
+    expect(repoState.repos).toEqual(expect.arrayContaining([expect.objectContaining({repo:"owner/demo",description:"Updated desc"})]));
+    expect((await api("repos/delete",{repo:"owner/demo"})).status).toBe(200);
+    expect((await api("repos/delete",{repo:"owner/demo"})).status).toBe(404);
+    const afterDel=await (await api("state")).json() as {repos:{repo:string}[];policy:{repo:string}[]};
+    expect(afterDel.repos.some(r=>r.repo==="owner/demo")).toBe(false);
+    expect(afterDel.policy.some(p=>p.repo==="owner/demo")).toBe(false);
     expect(await tool(gem.access_token,"whoami",{})).toEqual({client:gem.id,role:"gemini",alias:"Main Gemini"});
     expect(await tool(dot.access_token,"whoami",{})).toEqual({client:dot.id,role:"dot",alias:"Build Dot"});
     expect((await tool(dot.access_token,"get_request",{id:titled.id})).client_alias).toBe("Main Gemini");

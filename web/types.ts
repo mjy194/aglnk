@@ -11,6 +11,12 @@ export interface ClientRow {
   revoked: number;
 }
 
+export interface RepoRow {
+  repo: string;
+  description?: string | null;
+  created: number;
+}
+
 export interface PolicyRow {
   client: string;
   repo: string;
@@ -62,6 +68,7 @@ export interface DeliveryRow {
 
 export interface AdminState {
   clients: ClientRow[];
+  repos?: RepoRow[];
   policy: PolicyRow[];
   requests: RequestRow[];
   reports: ReportRow[];

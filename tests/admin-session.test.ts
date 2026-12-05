@@ -3,7 +3,7 @@ import {createAdminSessionController,type FetchLike,type FetchResponseLike,type 
 import type {AdminState} from "../web/types";
 
 const sampleState:AdminState={
-  clients:[],policy:[],requests:[],reports:[],subscriptions:[],artifacts:[],deliveries:[]
+  clients:[],repos:[],policy:[],requests:[],reports:[],subscriptions:[],artifacts:[],deliveries:[]
 };
 
 function deferred<T>() {

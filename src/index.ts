@@ -171,6 +171,7 @@ const uuid=z.string().uuid();
 app.get("/admin/api/state",async c=>{
   const rows=await c.env.DB.batch([
     c.env.DB.prepare("SELECT id,role,alias,EXISTS(SELECT 1 FROM revoked WHERE client=id) revoked FROM clients"),
+    c.env.DB.prepare("SELECT repo,description,created FROM repos ORDER BY repo ASC"),
     c.env.DB.prepare("SELECT * FROM policy"),
     c.env.DB.prepare("SELECT id,client,thread,parent,kind,title,status,created,updated,body,result FROM requests ORDER BY created DESC, id DESC LIMIT 50"),
     c.env.DB.prepare("SELECT id,request,report_key,body,created FROM reports WHERE request IN (SELECT id FROM requests ORDER BY created DESC, id DESC LIMIT 50) ORDER BY created DESC, rowid DESC LIMIT 200"),
@@ -178,8 +179,8 @@ app.get("/admin/api/state",async c=>{
     c.env.DB.prepare("SELECT * FROM artifacts ORDER BY created DESC LIMIT 50"),
     c.env.DB.prepare("SELECT state,COUNT(*) count FROM deliveries GROUP BY state")
   ]);
-  const [clients,policy,requests,reports,subscriptions,artifacts,deliveries]=rows.map(r=>r.results);
-  return c.json({clients,policy,requests,reports,subscriptions,artifacts,deliveries});
+  const [clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries]=rows.map(r=>r.results);
+  return c.json({clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries});
 });
 async function input(req:Request) {try{return JSON.parse(await bounded(req,8192));}catch{return null;}}
 const geminiRedirect=z.string().trim().max(2048).refine(uri=>{
@@ -218,14 +219,46 @@ app.post("/admin/api/client/alias",async c=>{
   if(!updated) return c.text("Client not found",404,privateHeaders);
   return c.json({ok:true,alias},200,privateHeaders);
 });
+const repoDescSchema=z.string().trim().max(200).refine(s=>s.length===0||/^[^\r\n\x00-\x1f]+$/.test(s));
+app.post("/admin/api/repos",async c=>{
+  const parsed=z.object({repo:repoSchema,description:repoDescSchema.optional()}).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success) return c.text("仓库格式无效（需 owner/repo，备注单行且不超过 200 字）。",400,privateHeaders);
+  const repo=parsed.data.repo.toLowerCase(), description=parsed.data.description||null, created=now();
+  const res=await stmt(c.env,"INSERT OR IGNORE INTO repos(repo,description,created) VALUES(?,?,?)",repo,description,created).run();
+  if(!res.meta.changes) return c.text("仓库已存在。",409,privateHeaders);
+  return c.json({ok:true,repo,description,created},201,privateHeaders);
+});
+app.post("/admin/api/repos/update",async c=>{
+  const parsed=z.object({repo:repoSchema,description:repoDescSchema}).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success) return c.text("仓库备注格式无效（需单行且不超过 200 字）。",400,privateHeaders);
+  const repo=parsed.data.repo.toLowerCase(), description=parsed.data.description||null;
+  const updated=await stmt(c.env,"UPDATE repos SET description=? WHERE repo=? RETURNING repo",description,repo).first();
+  if(!updated) return c.text("Repository not found",404,privateHeaders);
+  return c.json({ok:true,repo,description},200,privateHeaders);
+});
+app.post("/admin/api/repos/delete",async c=>{
+  const parsed=z.object({repo:repoSchema}).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success) return c.text("Invalid repository",400,privateHeaders);
+  const repo=parsed.data.repo.toLowerCase();
+  const [delRepo]=await c.env.DB.batch([
+    stmt(c.env,"DELETE FROM repos WHERE repo=? RETURNING repo",repo),
+    stmt(c.env,"DELETE FROM policy WHERE repo=?",repo)
+  ]);
+  if(!delRepo.results.length) return c.text("Repository not found",404,privateHeaders);
+  return c.json({ok:true,repo},200,privateHeaders);
+});
 app.post("/admin/api/policy",async c=>{
   const a=z.object({client:z.string().min(1).max(500),repo:repoSchema,mode:z.enum(["none","read","write"])}).safeParse(await input(c.req.raw));
   if(!a.success) return c.text("Invalid access rule",400);
   const {client,repo,mode}=a.data;
+  const normalizedRepo=repo.toLowerCase();
   const r=await stmt(c.env,"SELECT role FROM clients WHERE id=?",client).first<{role:string}>();
   if(!r || await revoked(c.env,client)) return c.text("Active client required",400);
-  if(mode==="none") await stmt(c.env,"DELETE FROM policy WHERE client=? AND repo=?",client,repo.toLowerCase()).run();
-  else await stmt(c.env,"INSERT INTO policy VALUES(?,?,?) ON CONFLICT(client,repo) DO UPDATE SET mode=excluded.mode",client,repo.toLowerCase(),mode).run();
+  if(mode==="none") await stmt(c.env,"DELETE FROM policy WHERE client=? AND repo=?",client,normalizedRepo).run();
+  else await c.env.DB.batch([
+    stmt(c.env,"INSERT OR IGNORE INTO repos(repo,description,created) VALUES(?,NULL,?)",normalizedRepo,now()),
+    stmt(c.env,"INSERT INTO policy VALUES(?,?,?) ON CONFLICT(client,repo) DO UPDATE SET mode=excluded.mode",client,normalizedRepo,mode)
+  ]);
   return c.json({ok:true});
 });
 app.post("/admin/api/revoke",async c=>{

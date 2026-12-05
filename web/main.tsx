@@ -9,6 +9,7 @@ import {
   type GeminiCredentials,
   type PolicyMode,
   type PolicyRow,
+  type RepoRow,
   type ReportRow,
   type RequestStatus,
   type ThreadGroup,
@@ -22,7 +23,7 @@ import {
 } from "./types";
 import "./style.css";
 
-type ViewId = "workbench" | "access" | "diagnostics";
+type ViewId = "workbench" | "repos" | "access" | "diagnostics";
 
 const STATUS_META: Record<RequestStatus, { label: string; cls: string; pulse?: boolean }> = {
   queued: { label: "排队中", cls: "badge-warn", pulse: true },
@@ -610,21 +611,392 @@ function ClientCard({
   );
 }
 
+function ReposView({
+  state,
+  working,
+  onCreateRepo,
+  onUpdateRepo,
+  onDeleteRepo,
+  onSavePolicy,
+  onCopied
+}: {
+  state: AdminState;
+  working: boolean;
+  onCreateRepo: (repo: string, description: string) => Promise<void>;
+  onUpdateRepo: (repo: string, description: string) => Promise<void>;
+  onDeleteRepo: (repo: string) => Promise<void>;
+  onSavePolicy: (client: string, repo: string, mode: "none" | PolicyMode) => Promise<void>;
+  onCopied: (msg: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [showCreate, setShowCreate] = useState(false);
+  const [newRepo, setNewRepo] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [selectedRepo, setSelectedRepo] = useState<string | null>(null);
+  const [descDraft, setDescDraft] = useState("");
+  const [confirmDeleteRepo, setConfirmDeleteRepo] = useState<string | null>(null);
+  const [addClientId, setAddClientId] = useState("");
+  const [addMode, setAddMode] = useState<PolicyMode>("read");
+
+  const clientById = useMemo(() => {
+    const map = new Map<string, ClientRow>();
+    for (const c of state.clients) map.set(c.id, c);
+    return map;
+  }, [state.clients]);
+
+  const activeClients = useMemo(
+    () => state.clients.filter(c => !c.revoked),
+    [state.clients]
+  );
+
+  const policiesByRepo = useMemo(() => {
+    const map = new Map<string, PolicyRow[]>();
+    for (const p of state.policy) {
+      const key = p.repo.toLowerCase();
+      const list = map.get(key) ?? [];
+      list.push(p);
+      map.set(key, list);
+    }
+    return map;
+  }, [state.policy]);
+
+  const repoList = useMemo<RepoRow[]>(() => {
+    const map = new Map<string, RepoRow>();
+    for (const r of state.repos ?? []) {
+      map.set(r.repo.toLowerCase(), { ...r, repo: r.repo.toLowerCase() });
+    }
+    for (const p of state.policy) {
+      const key = p.repo.toLowerCase();
+      if (!map.has(key)) map.set(key, { repo: key, description: null, created: 0 });
+    }
+    return [...map.values()].sort((a, b) => a.repo.localeCompare(b.repo));
+  }, [state.repos, state.policy]);
+
+  const filteredRepos = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return repoList;
+    return repoList.filter(r => {
+      if (r.repo.toLowerCase().includes(q)) return true;
+      if ((r.description ?? "").toLowerCase().includes(q)) return true;
+      const grants = policiesByRepo.get(r.repo) ?? [];
+      return grants.some(g => {
+        const c = clientById.get(g.client);
+        return (
+          g.client.toLowerCase().includes(q) ||
+          (c?.alias ?? "").toLowerCase().includes(q)
+        );
+      });
+    });
+  }, [repoList, query, policiesByRepo, clientById]);
+
+  const activeRepo = useMemo(
+    () => filteredRepos.find(r => r.repo === selectedRepo) ?? filteredRepos[0] ?? null,
+    [filteredRepos, selectedRepo]
+  );
+
+  useEffect(() => {
+    setDescDraft(activeRepo?.description ?? "");
+    setConfirmDeleteRepo(null);
+  }, [activeRepo?.repo, activeRepo?.description]);
+
+  const activeGrants = useMemo(
+    () => (activeRepo ? policiesByRepo.get(activeRepo.repo) ?? [] : []),
+    [activeRepo, policiesByRepo]
+  );
+
+  const availableAgents = useMemo(() => {
+    const grantedIds = new Set(activeGrants.map(g => g.client));
+    return activeClients.filter(c => !grantedIds.has(c.id));
+  }, [activeClients, activeGrants]);
+
+  const effectiveAddClientId = useMemo(() => {
+    if (addClientId && availableAgents.some(c => c.id === addClientId)) return addClientId;
+    return availableAgents[0]?.id ?? "";
+  }, [addClientId, availableAgents]);
+
+  return (
+    <div className="workbench">
+      <aside className="thread-pane">
+        <div className="pane-head">
+          <div className="turn-head" style={{ marginBottom: 8 }}>
+            <strong style={{ fontSize: 14 }}>GitHub 仓库（{repoList.length}）</strong>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => setShowCreate(v => !v)}
+            >
+              {showCreate ? "收起" : "+ 创建仓库"}
+            </button>
+          </div>
+          <input
+            className="input"
+            type="search"
+            placeholder="搜索仓库名、备注或 Agent 别名..."
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+          />
+          {showCreate && (
+            <form
+              style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}
+              onSubmit={async e => {
+                e.preventDefault();
+                const target = newRepo.trim().toLowerCase();
+                if (!target) return;
+                await onCreateRepo(target, newDesc.trim());
+                setSelectedRepo(target);
+                setNewRepo("");
+                setNewDesc("");
+                setShowCreate(false);
+              }}
+            >
+              <input
+                className="input mono"
+                required
+                placeholder="仓库名：owner/repo"
+                value={newRepo}
+                onChange={e => setNewRepo(e.target.value)}
+              />
+              <input
+                className="input"
+                maxLength={200}
+                placeholder="备注说明（可选）"
+                value={newDesc}
+                onChange={e => setNewDesc(e.target.value)}
+              />
+              <button type="submit" className="btn btn-primary btn-sm" disabled={working}>
+                创建并编辑
+              </button>
+            </form>
+          )}
+        </div>
+
+        <div className="thread-list">
+          {filteredRepos.length === 0 ? (
+            <div className="empty">暂无仓库，点击右上角“+ 创建仓库”添加。</div>
+          ) : (
+            filteredRepos.map(r => {
+              const grants = policiesByRepo.get(r.repo) ?? [];
+              const writeCount = grants.filter(g => g.mode === "write").length;
+              const isSelected = activeRepo?.repo === r.repo;
+              return (
+                <button
+                  key={r.repo}
+                  type="button"
+                  className={`thread-item ${isSelected ? "selected" : ""}`}
+                  onClick={() => setSelectedRepo(r.repo)}
+                >
+                  <div className="thread-top">
+                    <span className="mono" style={{ fontWeight: 600, color: "var(--text)", fontSize: 13 }}>
+                      {r.repo}
+                    </span>
+                    <span className={`badge ${grants.length > 0 ? "badge-ok" : "badge-muted"}`}>
+                      {grants.length} 个 Agent
+                    </span>
+                  </div>
+                  {r.description && <div className="thread-title">{r.description}</div>}
+                  <div className="thread-foot">
+                    <span>读写 {writeCount}</span>
+                    <span>· 只读 {grants.length - writeCount}</span>
+                    {r.created > 0 && <span>· {formatRelative(r.created)}</span>}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </aside>
+
+      <section className="detail-panel">
+        {!activeRepo ? (
+          <div className="empty">从左侧选择一个仓库进行编辑，或创建新的 GitHub 仓库。</div>
+        ) : (
+          <>
+            <div className="detail-head">
+              <div>
+                <h2 className="mono">{activeRepo.repo}</h2>
+                <div className="meta-left" style={{ marginTop: 6 }}>
+                  <CopyChip value={activeRepo.repo} label="复制仓库名" onCopied={onCopied} />
+                  <span className="badge badge-muted">已授权 {activeGrants.length} 个 Agent</span>
+                  {activeRepo.created > 0 && (
+                    <span className="meta-time">创建于：{formatTime(activeRepo.created)}</span>
+                  )}
+                </div>
+              </div>
+              <div className="row-actions">
+                {confirmDeleteRepo === activeRepo.repo ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger-solid"
+                      disabled={working}
+                      onClick={async () => {
+                        await onDeleteRepo(activeRepo.repo);
+                        setConfirmDeleteRepo(null);
+                      }}
+                    >
+                      确认删除（同时清空授权）
+                    </button>
+                    <button type="button" className="btn btn-sm" onClick={() => setConfirmDeleteRepo(null)}>
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    disabled={working}
+                    onClick={() => setConfirmDeleteRepo(activeRepo.repo)}
+                  >
+                    删除仓库
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="timeline">
+              <article className="turn-card">
+                <div className="block-label" style={{ marginBottom: 8 }}>仓库备注</div>
+                <form
+                  className="inline-form"
+                  onSubmit={async e => {
+                    e.preventDefault();
+                    await onUpdateRepo(activeRepo.repo, descDraft.trim());
+                  }}
+                >
+                  <input
+                    className="input"
+                    maxLength={200}
+                    placeholder="填写仓库用途说明（留空则清除）"
+                    value={descDraft}
+                    onChange={e => setDescDraft(e.target.value)}
+                  />
+                  <button type="submit" className="btn btn-sm btn-primary" disabled={working}>
+                    保存备注
+                  </button>
+                </form>
+              </article>
+
+              <article className="turn-card">
+                <div className="turn-head" style={{ marginBottom: 10 }}>
+                  <div className="block-label" style={{ margin: 0 }}>
+                    授权 Agent 列表（{activeGrants.length}）
+                  </div>
+                </div>
+
+                {activeClients.length === 0 ? (
+                  <div className="meta-time">当前没有活跃客户端，请先在“客户端接入”页接入 Gemini 或 Dot。</div>
+                ) : availableAgents.length === 0 ? (
+                  <div className="meta-time" style={{ marginBottom: 10 }}>
+                    所有活跃 Agent 均已添加到本仓库，可在下方直接调整权限或移除。
+                  </div>
+                ) : (
+                  <form
+                    className="inline-form"
+                    style={{ marginBottom: 12 }}
+                    onSubmit={async e => {
+                      e.preventDefault();
+                      if (!effectiveAddClientId) return;
+                      await onSavePolicy(effectiveAddClientId, activeRepo.repo, addMode);
+                    }}
+                  >
+                    <select
+                      className="select"
+                      style={{ flex: 1, minWidth: 200 }}
+                      value={effectiveAddClientId}
+                      onChange={e => setAddClientId(e.target.value)}
+                    >
+                      {availableAgents.map(c => (
+                        <option key={c.id} value={c.id}>
+                          {clientDisplayLabel(c)}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="select"
+                      value={addMode}
+                      onChange={e => setAddMode(e.target.value as PolicyMode)}
+                    >
+                      <option value="read">只读</option>
+                      <option value="write">读写</option>
+                    </select>
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={working}>
+                      + 添加 Agent
+                    </button>
+                  </form>
+                )}
+
+                {activeGrants.length === 0 ? (
+                  <div className="empty" style={{ padding: "18px 0 6px" }}>
+                    该仓库尚未添加任何 Agent（默认拒绝访问）。
+                  </div>
+                ) : (
+                  <div className="policy-list">
+                    {activeGrants.map(grant => {
+                      const client = clientById.get(grant.client);
+                      return (
+                        <div key={grant.client} className="policy-row">
+                          <div className="meta-left">
+                            {client && (
+                              <span className={`badge ${client.role === "gemini" ? "badge-info" : "badge-ok"}`}>
+                                {client.role === "gemini" ? "Gemini" : "Dot"}
+                              </span>
+                            )}
+                            <strong style={{ color: "var(--text)", fontSize: 13.5 }}>
+                              {client?.alias?.trim() || shortId(grant.client)}
+                            </strong>
+                            <CopyChip value={grant.client} label={`#${shortId(grant.client)}`} onCopied={onCopied} />
+                          </div>
+                          <div className="row-actions">
+                            <select
+                              className="select"
+                              aria-label="修改权限"
+                              disabled={working}
+                              value={grant.mode}
+                              onChange={e =>
+                                void onSavePolicy(grant.client, activeRepo.repo, e.target.value as PolicyMode)
+                              }
+                            >
+                              <option value="read">只读</option>
+                              <option value="write">读写</option>
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              disabled={working}
+                              onClick={() => void onSavePolicy(grant.client, activeRepo.repo, "none")}
+                            >
+                              移除
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </article>
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
 function AccessView({
   state,
   working,
   onCreateGemini,
   onSaveAlias,
-  onSavePolicy,
   onRevoke,
+  onGoRepos,
   onCopied
 }: {
   state: AdminState;
   working: boolean;
   onCreateGemini: (redirectUri: string, alias: string) => Promise<GeminiCredentials>;
   onSaveAlias: (client: string, alias: string) => Promise<void>;
-  onSavePolicy: (client: string, repo: string, mode: "none" | PolicyMode) => Promise<void>;
   onRevoke: (client: string) => Promise<void>;
+  onGoRepos: () => void;
   onCopied: (msg: string) => void;
 }) {
   const [showCreate, setShowCreate] = useState(false);
@@ -636,10 +1008,6 @@ function AccessView({
   const [creating, setCreating] = useState(false);
   const [showRevoked, setShowRevoked] = useState(false);
 
-  const [policyClient, setPolicyClient] = useState("");
-  const [policyRepo, setPolicyRepo] = useState("");
-  const [policyMode, setPolicyMode] = useState<PolicyMode>("read");
-
   const lastSeenByClient = useMemo(() => {
     const map = new Map<string, number>();
     for (const r of state.requests) {
@@ -649,37 +1017,16 @@ function AccessView({
     return map;
   }, [state.requests]);
 
-  const clientById = useMemo(() => {
-    const map = new Map<string, ClientRow>();
-    for (const c of state.clients) map.set(c.id, c);
-    return map;
-  }, [state.clients]);
-
   const activeClients = useMemo(() => {
     return state.clients
       .filter(c => !c.revoked)
       .sort((a, b) => (lastSeenByClient.get(b.id) ?? 0) - (lastSeenByClient.get(a.id) ?? 0));
   }, [state.clients, lastSeenByClient]);
 
-  const effectivePolicyClient = useMemo(() => {
-    if (policyClient && activeClients.some(c => c.id === policyClient)) return policyClient;
-    return activeClients[0]?.id ?? "";
-  }, [policyClient, activeClients]);
-
   const policyCountByClient = useMemo(() => {
     const map = new Map<string, number>();
     for (const p of state.policy) map.set(p.client, (map.get(p.client) ?? 0) + 1);
     return map;
-  }, [state.policy]);
-
-  const policiesByRepo = useMemo(() => {
-    const map = new Map<string, PolicyRow[]>();
-    for (const p of state.policy) {
-      const list = map.get(p.repo) ?? [];
-      list.push(p);
-      map.set(p.repo, list);
-    }
-    return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
   }, [state.policy]);
 
   const mostRecentGeminiId = useMemo(() => {
@@ -716,134 +1063,16 @@ function AccessView({
 
   return (
     <div>
-      {/* 1. Centralized GitHub Repository Permissions */}
       <div className="panel">
         <div className="panel-head">
           <div>
-            <h2>GitHub 仓库权限（{state.policy.length}）</h2>
-            <p>按仓库集中管理所有接入客户端（Gemini / Dot）的只读与读写授权，未列出的仓库默认拒绝访问。</p>
-          </div>
-        </div>
-        <div className="panel-body">
-          {activeClients.length === 0 ? (
-            <div className="meta-time">请先在下方接入至少一个活跃客户端，再授予仓库权限。</div>
-          ) : (
-            <form
-              className="inline-form"
-              onSubmit={async e => {
-                e.preventDefault();
-                if (!effectivePolicyClient || !policyRepo.trim()) return;
-                await onSavePolicy(effectivePolicyClient, policyRepo.trim(), policyMode);
-                setPolicyRepo("");
-              }}
-            >
-              <select
-                className="select"
-                style={{ minWidth: 210 }}
-                value={effectivePolicyClient}
-                onChange={e => setPolicyClient(e.target.value)}
-              >
-                {activeClients.map(c => (
-                  <option key={c.id} value={c.id}>
-                    {clientDisplayLabel(c)}
-                  </option>
-                ))}
-              </select>
-              <input
-                className="input mono"
-                required
-                placeholder="输入仓库：owner/repo"
-                value={policyRepo}
-                onChange={e => setPolicyRepo(e.target.value)}
-              />
-              <select className="select" value={policyMode} onChange={e => setPolicyMode(e.target.value as PolicyMode)}>
-                <option value="read">只读</option>
-                <option value="write">读写</option>
-              </select>
-              <button className="btn btn-primary btn-sm" disabled={working}>
-                授予权限
-              </button>
-            </form>
-          )}
-
-          {policiesByRepo.length === 0 ? (
-            <div className="empty" style={{ padding: "20px 0 8px" }}>
-              当前尚未授予任何 GitHub 仓库权限。
-            </div>
-          ) : (
-            <div className="policy-list" style={{ marginTop: 14, gap: 12 }}>
-              {policiesByRepo.map(([repo, rows]) => (
-                <div
-                  key={repo}
-                  style={{
-                    border: "1px solid var(--border)",
-                    borderRadius: 10,
-                    padding: "12px 14px",
-                    background: "rgba(15, 23, 42, 0.35)"
-                  }}
-                >
-                  <div className="meta-left" style={{ marginBottom: 10 }}>
-                    <strong className="mono" style={{ fontSize: 13.5, color: "var(--text)" }}>
-                      {repo}
-                    </strong>
-                    <span className="badge badge-muted">{rows.length} 个客户端</span>
-                  </div>
-                  <div className="policy-list">
-                    {rows.map(row => {
-                      const client = clientById.get(row.client);
-                      return (
-                        <div key={`${row.repo}:${row.client}`} className="policy-row">
-                          <div className="meta-left">
-                            {client && (
-                              <span className={`badge ${client.role === "gemini" ? "badge-info" : "badge-ok"}`}>
-                                {client.role === "gemini" ? "Gemini" : "Dot"}
-                              </span>
-                            )}
-                            <span style={{ color: "var(--text)", fontWeight: 500 }}>
-                              {client?.alias?.trim() || shortId(row.client)}
-                            </span>
-                            <span className="mono meta-time">#{shortId(row.client)}</span>
-                            <span className={`badge ${row.mode === "write" ? "badge-warn" : "badge-ok"}`}>
-                              {row.mode === "write" ? "读写" : "只读"}
-                            </span>
-                          </div>
-                          <div className="row-actions">
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              disabled={working}
-                              onClick={() => void onSavePolicy(row.client, row.repo, row.mode === "write" ? "read" : "write")}
-                            >
-                              改{row.mode === "write" ? "只读" : "读写"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              disabled={working}
-                              onClick={() => void onSavePolicy(row.client, row.repo, "none")}
-                            >
-                              移除
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* 2. Connected Clients & Alias Management */}
-      <div className="panel" style={{ marginTop: 16 }}>
-        <div className="panel-head">
-          <div>
             <h2>已接入客户端（{activeClients.length}）</h2>
-            <p>支持为任意客户端设置易记别名，MCP 侧可通过 <code>whoami</code> 与任务详情感知别名，便于多实例区分。</p>
+            <p>支持为任意客户端设置易记别名（MCP 可通过 <code>whoami</code> 与任务详情感知）；仓库权限请在“仓库管理”页统一配置。</p>
           </div>
           <div className="row-actions">
+            <button type="button" className="btn btn-sm" onClick={onGoRepos}>
+              管理仓库权限 →
+            </button>
             <button
               type="button"
               className="btn btn-sm"
@@ -873,7 +1102,7 @@ function AccessView({
               />
             </div>
             <p className="meta-time" style={{ margin: 0, lineHeight: 1.6 }}>
-              Dot 支持 OAuth 动态客户端注册：直接在 Dot 侧配置上方 MCP 地址，会自动跳转至本网关 <code>/authorize</code> 页面并提示输入 <code>DOT_PAIR_KEY</code> 完成配对；配对后即可在下方卡片中设置别名，并在上方统一管理 GitHub 仓库权限。
+              Dot 支持 OAuth 动态客户端注册：直接在 Dot 侧配置上方 MCP 地址，会自动跳转至本网关 <code>/authorize</code> 页面并提示输入 <code>DOT_PAIR_KEY</code> 完成配对；配对后即可在下方卡片中设置别名，并在“仓库管理”页添加至指定仓库。
             </p>
           </div>
         )}
@@ -1434,7 +1663,15 @@ function App() {
             {(
               [
                 ["workbench", "协作工作台", threads.length],
-                ["access", "连接与权限", activeClients.length],
+                [
+                  "repos",
+                  "仓库管理",
+                  new Set([
+                    ...(state.repos ?? []).map(r => r.repo.toLowerCase()),
+                    ...state.policy.map(p => p.repo.toLowerCase())
+                  ]).size
+                ],
+                ["access", "客户端接入", activeClients.length],
                 ["diagnostics", "产物与事件", state.artifacts.length]
               ] as const
             ).map(([id, label, count]) => (
@@ -1468,6 +1705,26 @@ function App() {
           />
         )}
 
+        {view === "repos" && (
+          <ReposView
+            state={state}
+            working={working}
+            onCreateRepo={(repo, description) =>
+              mutate("repos", { repo, ...(description ? { description } : {}) }, "POST", "已创建仓库")
+            }
+            onUpdateRepo={(repo, description) =>
+              mutate("repos/update", { repo, description }, "POST", "已保存仓库备注")
+            }
+            onDeleteRepo={repo =>
+              mutate("repos/delete", { repo }, "POST", "已删除仓库并清空关联授权")
+            }
+            onSavePolicy={(client, repo, mode) =>
+              mutate("policy", { client, repo, mode }, "POST", mode === "none" ? "已移除 Agent 授权" : "已更新 Agent 权限")
+            }
+            onCopied={flashNotice}
+          />
+        )}
+
         {view === "access" && (
           <AccessView
             state={state}
@@ -1476,10 +1733,8 @@ function App() {
             onSaveAlias={(client, alias) =>
               mutate("client/alias", { client, alias }, "POST", alias ? "已保存客户端别名" : "已清除客户端别名")
             }
-            onSavePolicy={(client, repo, mode) =>
-              mutate("policy", { client, repo, mode }, "POST", mode === "none" ? "已移除仓库授权" : "已保存仓库授权")
-            }
             onRevoke={client => mutate("revoke", { client }, "POST", "已撤销客户端及相关授权")}
+            onGoRepos={() => setView("repos")}
             onCopied={flashNotice}
           />
         )}
