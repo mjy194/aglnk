@@ -121,6 +121,7 @@ export interface AdminState {
   subscriptions: SubscriptionRow[];
   artifacts: ArtifactRow[];
   deliveries: DeliveryRow[];
+  active_requests?: { queued: number; running: number; total: number };
   github?: GitHubConnectionStatus;
 }
 

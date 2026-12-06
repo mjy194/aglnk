@@ -180,11 +180,16 @@ app.get("/admin/api/state",async c=>{
     c.env.DB.prepare("SELECT id,request,report_key,body,created FROM reports WHERE request IN (SELECT id FROM requests ORDER BY created DESC, id DESC LIMIT 50) ORDER BY created DESC, rowid DESC LIMIT 200"),
     c.env.DB.prepare("SELECT id,owner,thread,expires FROM subscriptions ORDER BY expires DESC LIMIT 50"),
     c.env.DB.prepare("SELECT * FROM artifacts ORDER BY created DESC LIMIT 50"),
-    c.env.DB.prepare("SELECT state,COUNT(*) count FROM deliveries GROUP BY state")
+    c.env.DB.prepare("SELECT state,COUNT(*) count FROM deliveries GROUP BY state"),
+    c.env.DB.prepare("SELECT status,COUNT(*) count FROM requests WHERE status IN ('queued','running') GROUP BY status")
   ]);
-  const [clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries]=rows.map(r=>r.results);
+  const [clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries,activeRows]=rows.map(r=>r.results);
+  const activeCounts=activeRows as {status:string;count:number}[];
+  const queuedCount=activeCounts.find(r=>r.status==="queued")?.count ?? 0;
+  const runningCount=activeCounts.find(r=>r.status==="running")?.count ?? 0;
+  const active_requests={queued:queuedCount,running:runningCount,total:queuedCount+runningCount};
   const github=await getGitHubStatus(c.env);
-  return c.json({clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries,github});
+  return c.json({clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries,active_requests,github});
 });
 async function input(req:Request) {try{return JSON.parse(await bounded(req,8192));}catch{return null;}}
 const geminiRedirect=z.string().trim().max(2048).refine(uri=>{
@@ -358,12 +363,12 @@ app.post("/admin/api/policy",async c=>{
   if(!a.success) return c.text("Invalid access rule",400,privateHeaders);
   const {client,repo,mode}=a.data;
   const normalizedRepo=repo.toLowerCase();
-  const r=await stmt(c.env,"SELECT role FROM clients WHERE id=?",client).first<{role:string}>();
-  if(!r || await revoked(c.env,client)) return c.text("Active client required",400,privateHeaders);
   if(mode==="none") {
     await stmt(c.env,"DELETE FROM policy WHERE client=? AND repo=?",client,normalizedRepo).run();
     return c.json({ok:true},200,privateHeaders);
   }
+  const r=await stmt(c.env,"SELECT role FROM clients WHERE id=?",client).first<{role:string}>();
+  if(!r || await revoked(c.env,client)) return c.text("Active client required",400,privateHeaders);
   const res=await stmt(
     c.env,
     "INSERT INTO policy(client,repo,mode) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM repos WHERE repo=?) ON CONFLICT(client,repo) DO UPDATE SET mode=excluded.mode",

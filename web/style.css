@@ -611,6 +611,67 @@ code, .mono {
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.policy-row.is-granted {
+  background: var(--surface, #151922);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.policy-row.is-ungranted .policy-agent-name {
+  color: var(--text-muted);
+}
+
+.perm-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg, #0d1017);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.perm-seg button {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.perm-seg button:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.perm-seg button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.perm-seg button.active-none {
+  background: var(--bg-subtle);
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.perm-seg button.active-read {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.perm-seg button.active-write {
+  background: rgba(45, 212, 160, 0.14);
+  color: #5eead4;
+  border-color: rgba(45, 212, 160, 0.38);
 }
 
 .inline-add {

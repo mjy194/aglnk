@@ -191,9 +191,9 @@ function WorkbenchView({
           <div className="filter-pills">
             {(
               [
-                ["all", "全部会话"],
-                ["active", "进行中"],
-                ["failed", "含失败"]
+                ["all", `全部会话 (${threads.length})`],
+                ["active", `进行中 (${threads.filter(t => t.hasActive).length})`],
+                ["failed", `含失败 (${threads.filter(t => t.hasFailed).length})`]
               ] as const
             ).map(([id, label]) => (
               <button
@@ -497,15 +497,10 @@ function WorkbenchView({
   );
 }
 
-function clientDisplayLabel(c: ClientRow): string {
-  const roleLabel = c.role === "gemini" ? "Gemini" : "Dot";
-  const alias = c.alias?.trim();
-  return alias ? `${alias}（${roleLabel} · ${shortId(c.id)}）` : `${roleLabel} · ${shortId(c.id)}`;
-}
 
 function ClientCard({
   client,
-  policyCount,
+  policies,
   lastSeenMs,
   isMostRecent,
   working,
@@ -514,7 +509,7 @@ function ClientCard({
   onCopied
 }: {
   client: ClientRow;
-  policyCount: number;
+  policies: PolicyRow[];
   lastSeenMs: number | null;
   isMostRecent: boolean;
   working: boolean;
@@ -606,14 +601,23 @@ function ClientCard({
 
       <div className="meta-left" style={{ marginTop: 4 }}>
         <CopyChip value={client.id} label={client.id} onCopied={onCopied} />
-        <span className="meta-time">仓库授权：{policyCount} 个</span>
+        <span className="meta-time">仓库授权：{policies.length} 个</span>
         {lastSeenMs && <span className="meta-time">· 上次请求：{formatRelative(lastSeenMs)}</span>}
       </div>
+      {policies.length > 0 && (
+        <div className="meta-left" style={{ marginTop: 6, flexWrap: "wrap", gap: 6 }}>
+          {policies.map(p => (
+            <span key={p.repo} className={`badge ${p.mode === "write" ? "badge-info" : "badge-muted"}`}>
+              <span className="mono">{p.repo}</span> · {p.mode === "write" ? "读写" : "只读"}
+            </span>
+          ))}
+        </div>
+      )}
     </article>
   );
 }
 
-function ReposView({
+export function ReposView({
   state,
   working,
   pendingGithubInstallId,
@@ -663,8 +667,6 @@ function ReposView({
   const [selectedRepo, setSelectedRepo] = useState<string | null>(null);
   const [descDraft, setDescDraft] = useState("");
   const [confirmDeleteRepo, setConfirmDeleteRepo] = useState<string | null>(null);
-  const [addClientId, setAddClientId] = useState("");
-  const [addMode, setAddMode] = useState<PolicyMode>("read");
   const [showGhPanel, setShowGhPanel] = useState(false);
   const [ghLoading, setGhLoading] = useState(false);
   const [ghError, setGhError] = useState("");
@@ -683,6 +685,7 @@ function ReposView({
   const [ghReposError, setGhReposError] = useState("");
   const [ghRemoteRepos, setGhRemoteRepos] = useState<GitHubRemoteRepo[] | null>(null);
   const [ghTotalCount, setGhTotalCount] = useState(0);
+  const [ghImportQuery, setGhImportQuery] = useState("");
   const [selectedImports, setSelectedImports] = useState<Record<string, boolean>>({});
 
   const clientById = useMemo(() => {
@@ -751,18 +754,35 @@ function ReposView({
     [activeRepo, policiesByRepo]
   );
 
-  const availableAgents = useMemo(() => {
-    const grantedIds = new Set(activeGrants.map(g => g.client));
-    return activeClients.filter(c => !grantedIds.has(c.id));
-  }, [activeClients, activeGrants]);
+  const sortedActiveClients = useMemo(
+    () =>
+      [...activeClients].sort((a, b) => {
+        if (a.role !== b.role) return a.role.localeCompare(b.role);
+        const la = (a.alias?.trim() || a.id).toLowerCase();
+        const lb = (b.alias?.trim() || b.id).toLowerCase();
+        return la.localeCompare(lb);
+      }),
+    [activeClients]
+  );
 
-  const effectiveAddClientId = useMemo(() => {
-    if (addClientId && availableAgents.some(c => c.id === addClientId)) return addClientId;
-    return availableAgents[0]?.id ?? "";
-  }, [addClientId, availableAgents]);
+  const grantByClient = useMemo(() => {
+    const map = new Map<string, PolicyMode>();
+    for (const g of activeGrants) map.set(g.client, g.mode);
+    return map;
+  }, [activeGrants]);
+
+  const orphanedGrants = useMemo(() => {
+    const activeIds = new Set(activeClients.map(c => c.id));
+    return activeGrants.filter(g => !activeIds.has(g.client));
+  }, [activeGrants, activeClients]);
+
+  const activeAgentGrantCount = useMemo(
+    () => sortedActiveClients.filter(c => grantByClient.has(c.id)).length,
+    [sortedActiveClients, grantByClient]
+  );
 
   const github = state.github;
-  const setupCallbackUrl = `${window.location.origin}/admin/github/callback`;
+  const setupCallbackUrl = typeof window !== "undefined" ? `${window.location.origin}/admin/github/callback` : "/admin/github/callback";
 
   async function handleLoadInstallations() {
     setShowGhPanel(true);
@@ -786,10 +806,12 @@ function ReposView({
       const payload = await onFetchGitHubRepos();
       setGhRemoteRepos(payload.repositories);
       setGhTotalCount(payload.total_count);
+      const unadded = payload.repositories.filter(r => !r.already_added);
       const nextSelected: Record<string, boolean> = {};
-      for (const item of payload.repositories) {
-        if (!item.already_added) nextSelected[item.repo] = true;
+      if (unadded.length <= 5) {
+        for (const item of unadded) nextSelected[item.repo] = true;
       }
+      setGhImportQuery("");
       setSelectedImports(nextSelected);
     } catch (err) {
       setGhReposError(err instanceof Error ? err.message : "无法拉取 GitHub 仓库列表。");
@@ -821,8 +843,33 @@ function ReposView({
     }
   }
 
+  const filteredRemoteRepos = useMemo(() => {
+    const q = ghImportQuery.trim().toLowerCase();
+    const list = ghRemoteRepos ?? [];
+    if (!q) return list;
+    return list.filter(r => r.repo.toLowerCase().includes(q) || (r.description ?? "").toLowerCase().includes(q));
+  }, [ghRemoteRepos, ghImportQuery]);
+  const selectableFilteredRemote = filteredRemoteRepos.filter(r => !r.already_added);
   const pendingImportList = (ghRemoteRepos ?? []).filter(r => !r.already_added && selectedImports[r.repo]);
   const importBatch = pendingImportList.slice(0, 100);
+  const activeClientIds = useMemo(() => new Set(activeClients.map(c => c.id)), [activeClients]);
+  const registeredRepoSet = useMemo(
+    () => new Set((state.repos ?? []).map(r => r.repo.toLowerCase())),
+    [state.repos]
+  );
+  const step1Done = Boolean(github?.app_configured);
+  const step2Done = Boolean(github?.connected);
+  const step3Done = useMemo(
+    () =>
+      state.policy.some(
+        p =>
+          (p.mode === "read" || p.mode === "write") &&
+          registeredRepoSet.has(p.repo.toLowerCase()) &&
+          activeClientIds.has(p.client)
+      ),
+    [state.policy, registeredRepoSet, activeClientIds]
+  );
+  const showOnboardingBar = !(step1Done && step2Done && step3Done);
 
   return (
     <div>
@@ -915,6 +962,34 @@ function ReposView({
             )}
           </div>
         </div>
+
+        {showOnboardingBar && (
+          <div
+            className="meta-left"
+            style={{
+              marginTop: 10,
+              padding: "8px 12px",
+              borderRadius: 8,
+              background: "rgba(255,255,255,0.03)",
+              border: "1px solid var(--border)",
+              gap: 12,
+              flexWrap: "wrap",
+              fontSize: 12
+            }}
+          >
+            <span className={`badge ${step1Done ? "badge-ok" : "badge-info"}`}>
+              {step1Done ? "✓" : "1"} 创建 GitHub App
+            </span>
+            <span className="meta-time">→</span>
+            <span className={`badge ${step2Done ? "badge-ok" : step1Done ? "badge-info" : "badge-muted"}`}>
+              {step2Done ? "✓" : "2"} 安装并选仓库
+            </span>
+            <span className="meta-time">→</span>
+            <span className={`badge ${step3Done ? "badge-ok" : step2Done ? "badge-info" : "badge-muted"}`}>
+              {step3Done ? "✓" : "3"} 导入仓库并授权 Agent
+            </span>
+          </div>
+        )}
 
         {pendingGithubManifest && (
           <div className="alert alert-ok" style={{ marginTop: 10 }}>
@@ -1164,8 +1239,38 @@ function ReposView({
               <div className="meta-time">当前安装下没有可访问的仓库，请在 GitHub App 设置中勾选仓库。</div>
             )}
             {ghRemoteRepos && ghRemoteRepos.length > 0 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240, overflowY: "auto" }}>
-                {ghRemoteRepos.map(item => (
+              <>
+                <div className="inline-form" style={{ marginBottom: 8 }}>
+                  <input
+                    className="input"
+                    type="search"
+                    placeholder="筛选 GitHub 仓库名或描述..."
+                    value={ghImportQuery}
+                    onChange={e => setGhImportQuery(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={selectableFilteredRemote.length === 0}
+                    onClick={() => {
+                      const next = { ...selectedImports };
+                      for (const item of selectableFilteredRemote) next[item.repo] = true;
+                      setSelectedImports(next);
+                    }}
+                  >
+                    全选当前 ({selectableFilteredRemote.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={pendingImportList.length === 0}
+                    onClick={() => setSelectedImports({})}
+                  >
+                    清空选择
+                  </button>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240, overflowY: "auto" }}>
+                {filteredRemoteRepos.map(item => (
                   <label
                     key={item.repo}
                     className="turn-head"
@@ -1185,7 +1290,11 @@ function ReposView({
                     {item.already_added && <span className="badge badge-ok">已导入</span>}
                   </label>
                 ))}
+                {filteredRemoteRepos.length === 0 && (
+                  <div className="meta-time" style={{ padding: "8px 4px" }}>没有匹配“{ghImportQuery}”的仓库。</div>
+                )}
               </div>
+              </>
             )}
           </div>
         )}
@@ -1357,93 +1466,88 @@ function ReposView({
               <article className="turn-card">
                 <div className="turn-head" style={{ marginBottom: 10 }}>
                   <div className="block-label" style={{ margin: 0 }}>
-                    授权 Agent 列表（{activeGrants.length}）
+                    Agent 权限（已授权 {activeAgentGrantCount} / {sortedActiveClients.length}）
                   </div>
+                  <span className="meta-time">点选立即生效</span>
                 </div>
 
-                {activeClients.length === 0 ? (
-                  <div className="meta-time">当前没有活跃 Agent，请先在“Agent 管理”页接入 Gemini 或 Dot。</div>
-                ) : availableAgents.length === 0 ? (
-                  <div className="meta-time" style={{ marginBottom: 10 }}>
-                    所有活跃 Agent 均已添加到本仓库，可在下方直接调整权限或移除。
-                  </div>
-                ) : (
-                  <form
-                    className="inline-form"
-                    style={{ marginBottom: 12 }}
-                    onSubmit={async e => {
-                      e.preventDefault();
-                      if (!effectiveAddClientId) return;
-                      await onSavePolicy(effectiveAddClientId, activeRepo.repo, addMode);
-                    }}
-                  >
-                    <select
-                      className="select"
-                      style={{ flex: 1, minWidth: 200 }}
-                      value={effectiveAddClientId}
-                      onChange={e => setAddClientId(e.target.value)}
-                    >
-                      {availableAgents.map(c => (
-                        <option key={c.id} value={c.id}>
-                          {clientDisplayLabel(c)}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      className="select"
-                      value={addMode}
-                      onChange={e => setAddMode(e.target.value as PolicyMode)}
-                    >
-                      <option value="read">只读</option>
-                      <option value="write">读写</option>
-                    </select>
-                    <button type="submit" className="btn btn-primary btn-sm" disabled={working}>
-                      + 添加 Agent
-                    </button>
-                  </form>
-                )}
-
-                {activeGrants.length === 0 ? (
+                {sortedActiveClients.length === 0 && orphanedGrants.length === 0 ? (
                   <div className="empty" style={{ padding: "18px 0 6px" }}>
-                    该仓库尚未添加任何 Agent（默认拒绝访问）。
+                    当前没有活跃 Agent，请先在“Agent 管理”页接入 Gemini 或 Dot。
                   </div>
                 ) : (
                   <div className="policy-list">
-                    {activeGrants.map(grant => {
+                    {sortedActiveClients.map(client => {
+                      const currentMode: "none" | PolicyMode = grantByClient.get(client.id) ?? "none";
+                      const isGranted = currentMode !== "none";
+                      return (
+                        <div
+                          key={client.id}
+                          className={`policy-row ${isGranted ? "is-granted" : "is-ungranted"}`}
+                        >
+                          <div className="meta-left">
+                            <span className={`badge ${client.role === "gemini" ? "badge-info" : "badge-ok"}`}>
+                              {client.role === "gemini" ? "Gemini" : "Dot"}
+                            </span>
+                            <strong
+                              className="policy-agent-name"
+                              style={{ fontSize: 13.5 }}
+                            >
+                              {client.alias?.trim() || shortId(client.id)}
+                            </strong>
+                            <CopyChip value={client.id} label={`#${shortId(client.id)}`} onCopied={onCopied} />
+                          </div>
+                          <div className="perm-seg" role="group" aria-label={`${client.alias?.trim() || shortId(client.id)} 权限`}>
+                            {(
+                              [
+                                ["none", "无权限"],
+                                ["read", "只读"],
+                                ["write", "读写"]
+                              ] as const
+                            ).map(([mode, label]) => {
+                              const active = currentMode === mode;
+                              return (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  disabled={working}
+                                  aria-pressed={active}
+                                  className={active ? `active-${mode}` : ""}
+                                  onClick={() => {
+                                    if (!active) void onSavePolicy(client.id, activeRepo.repo, mode);
+                                  }}
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {orphanedGrants.map(grant => {
                       const client = clientById.get(grant.client);
                       return (
                         <div key={grant.client} className="policy-row">
                           <div className="meta-left">
-                            {client && (
-                              <span className={`badge ${client.role === "gemini" ? "badge-info" : "badge-ok"}`}>
-                                {client.role === "gemini" ? "Gemini" : "Dot"}
-                              </span>
-                            )}
-                            <strong style={{ color: "var(--text)", fontSize: 13.5 }}>
+                            <span className="badge badge-muted">已撤销</span>
+                            <strong style={{ color: "var(--text-muted)", fontSize: 13.5 }}>
                               {client?.alias?.trim() || shortId(grant.client)}
                             </strong>
                             <CopyChip value={grant.client} label={`#${shortId(grant.client)}`} onCopied={onCopied} />
                           </div>
                           <div className="row-actions">
-                            <select
-                              className="select"
-                              aria-label="修改权限"
-                              disabled={working}
-                              value={grant.mode}
-                              onChange={e =>
-                                void onSavePolicy(grant.client, activeRepo.repo, e.target.value as PolicyMode)
-                              }
-                            >
-                              <option value="read">只读</option>
-                              <option value="write">读写</option>
-                            </select>
+                            <span className="badge badge-muted">
+                              {grant.mode === "write" ? "读写" : "只读"}
+                            </span>
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
                               disabled={working}
                               onClick={() => void onSavePolicy(grant.client, activeRepo.repo, "none")}
                             >
-                              移除
+                              清理
                             </button>
                           </div>
                         </div>
@@ -1500,9 +1604,13 @@ function AccessView({
       .sort((a, b) => (lastSeenByClient.get(b.id) ?? 0) - (lastSeenByClient.get(a.id) ?? 0));
   }, [state.clients, lastSeenByClient]);
 
-  const policyCountByClient = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const p of state.policy) map.set(p.client, (map.get(p.client) ?? 0) + 1);
+  const policiesByClient = useMemo(() => {
+    const map = new Map<string, PolicyRow[]>();
+    for (const p of state.policy) {
+      const list = map.get(p.client) ?? [];
+      list.push(p);
+      map.set(p.client, list);
+    }
     return map;
   }, [state.policy]);
 
@@ -1682,7 +1790,7 @@ function AccessView({
             <ClientCard
               key={c.id}
               client={c}
-              policyCount={policyCountByClient.get(c.id) ?? 0}
+              policies={policiesByClient.get(c.id) ?? []}
               lastSeenMs={lastSeenByClient.get(c.id) ?? null}
               isMostRecent={c.id === mostRecentGeminiId}
               working={working}
@@ -1959,13 +2067,24 @@ function App() {
     if (handled) window.history.replaceState(null, "", window.location.pathname);
   }, []);
 
+  const hasState = Boolean(state);
+  const workingRef = useRef(working);
+  workingRef.current = working;
+
   useEffect(() => {
-    if (!autoRefresh || !state) return;
+    if (!autoRefresh || !hasState) return;
     const timer = window.setInterval(() => {
-      void load(true);
+      if (!document.hidden && !workingRef.current) void load(true);
     }, 10_000);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, state, load]);
+    const onVisible = () => {
+      if (!document.hidden && !workingRef.current) void load(true);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [autoRefresh, hasState, load]);
 
   const reportsByReq = useMemo(() => {
     const map = new Map<string, ReportRow[]>();
@@ -2053,7 +2172,9 @@ function App() {
 
   const activeClients = state.clients.filter(c => !c.revoked);
   const geminiActive = activeClients.filter(c => c.role === "gemini").length;
-  const activeReqs = state.requests.filter(r => r.status === "queued" || r.status === "running").length;
+  const activeReqs =
+    state.active_requests?.total ??
+    state.requests.filter(r => r.status === "queued" || r.status === "running").length;
   const deadDeliveries = state.deliveries.find(d => d.state === "dead")?.count ?? 0;
   const activeSubs = state.subscriptions.filter(s => s.expires > Date.now());
   const nextSub = activeSubs[0];
@@ -2315,4 +2436,5 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+const rootEl = typeof document !== "undefined" ? document.getElementById("root") : null;
+if (rootEl) createRoot(rootEl).render(<App />);

@@ -507,7 +507,12 @@ describe("aglnk worker",()=>{
     expect(okCb.status).toBe(302);
     expect(okCb.headers.get("Location")).toBe("/admin?github_installation_id=7");
 
-    const initState=await (await api("state")).json() as {github:{app_configured:boolean;connected:boolean;source:string|null;installation_id:string|null}};
+    const initState=await (await api("state")).json() as {
+      active_requests:{queued:number;running:number;total:number};
+      github:{app_configured:boolean;connected:boolean;source:string|null;installation_id:string|null};
+    };
+    expect(initState.active_requests).toMatchObject({queued:expect.any(Number),running:expect.any(Number),total:expect.any(Number)});
+    expect(initState.active_requests.total).toBe(initState.active_requests.queued+initState.active_requests.running);
     expect(initState.github).toMatchObject({app_configured:true,connected:true,source:"env",installation_id:"7"});
 
     const installsRes=await api("github/installations");
@@ -625,5 +630,39 @@ describe("aglnk worker",()=>{
     expect(raceDoneB.status).toBe(200);
     expect(await raceDoneB.json()).toMatchObject({ok:true,github:{app_source:"db",app_id:"2"}});
     expect((await api("github/app/delete",{})).status).toBe(200);
+
+    // Global active_requests must reflect exact queued/running counts even when active rows fall outside the 50-row recent requests page
+    const beforeQueueState=await (await api("state")).json() as {active_requests:{queued:number;running:number;total:number}};
+    const maxCreatedRow=await database.prepare("SELECT COALESCE(MAX(created),0) AS m FROM requests").first<{m:number}>();
+    const baseTs=Math.max(Date.now(),Number(maxCreatedRow?.m??0))+10_000;
+    const insertReq=database.prepare(
+      "INSERT INTO requests (id,client,request_key,thread,parent,kind,body,status,created,ready,updated,result) VALUES (?,?,?,?,NULL,'task','fixture',?,?,?,?,NULL)"
+    );
+    await insertReq.bind("q-old-1","fixture-client","rk-q-1","th-q-1","queued",baseTs,baseTs,baseTs).run();
+    await insertReq.bind("q-old-2","fixture-client","rk-q-2","th-q-2","queued",baseTs+1,baseTs+1,baseTs+1).run();
+    await insertReq.bind("r-old-1","fixture-client","rk-r-1","th-r-1","running",baseTs+2,baseTs+2,baseTs+2).run();
+    for(let i=0;i<52;i++){
+      const ts=baseTs+10+i;
+      await insertReq.bind(`d-new-${i}`,"fixture-client",`rk-d-${i}`,`th-d-${i}`,"done",ts,ts,ts).run();
+    }
+    const afterQueueState=await (await api("state")).json() as {
+      requests:{id:string;status:string}[];
+      active_requests:{queued:number;running:number;total:number};
+    };
+    expect(afterQueueState.requests).toHaveLength(50);
+    expect(afterQueueState.requests.every(r=>r.status==="done")).toBe(true);
+    expect(afterQueueState.active_requests).toEqual({
+      queued:beforeQueueState.active_requests.queued+2,
+      running:beforeQueueState.active_requests.running+1,
+      total:beforeQueueState.active_requests.total+3
+    });
+
+    // Orphaned/revoked client policy cleanup via mode="none" must succeed while read/write still requires an active client
+    await database.prepare("INSERT OR IGNORE INTO repos(repo,description,created) VALUES('org/orphan-cleanup',NULL,?)").bind(Date.now()).run();
+    await database.prepare("INSERT OR REPLACE INTO policy(client,repo,mode) VALUES('ghost-revoked-client','org/orphan-cleanup','read')").run();
+    expect((await api("policy",{client:"ghost-revoked-client",repo:"org/orphan-cleanup",mode:"read"})).status).toBe(400);
+    expect((await api("policy",{client:"ghost-revoked-client",repo:"org/orphan-cleanup",mode:"none"})).status).toBe(200);
+    const orphanAfter=await database.prepare("SELECT 1 FROM policy WHERE client='ghost-revoked-client' AND repo='org/orphan-cleanup'").first();
+    expect(orphanAfter).toBeNull();
   });
 });
