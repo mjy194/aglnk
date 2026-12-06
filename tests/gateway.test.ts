@@ -334,6 +334,8 @@ describe("aglnk worker",()=>{
   it("enforces repository entitlements before calling GitHub and scopes installation tokens",async()=>{
     expect(await tool(gem.access_token,"github_get_file",{repo:"test/app",path:"src/index.ts"},true)).toBe("GitHub operation not authorized");
     expect(githubCalls).toHaveLength(0);
+    expect((await api("policy",{client:gem.id,repo:"test/app",mode:"read"})).status).toBe(404);
+    expect((await api("repos",{repo:"test/app"})).status).toBe(201);
     expect((await api("policy",{client:gem.id,repo:"test/app",mode:"read"})).status).toBe(200);
     expect(await tool(gem.access_token,"github_get_file",{repo:"test/app",path:"src/index.ts"})).toEqual({mock:true});
     expect(await tool(dot.access_token,"github_get_file",{repo:"test/app",path:"src/index.ts"},true)).toBe("GitHub operation not authorized");
@@ -406,6 +408,7 @@ describe("aglnk worker",()=>{
     expect(repoState.repos).toEqual(expect.arrayContaining([expect.objectContaining({repo:"owner/demo",description:"Updated desc"})]));
     expect((await api("repos/delete",{repo:"owner/demo"})).status).toBe(200);
     expect((await api("repos/delete",{repo:"owner/demo"})).status).toBe(404);
+    expect((await api("policy",{client:dot.id,repo:"owner/demo",mode:"write"})).status).toBe(404);
     const afterDel=await (await api("state")).json() as {repos:{repo:string}[];policy:{repo:string}[]};
     expect(afterDel.repos.some(r=>r.repo==="owner/demo")).toBe(false);
     expect(afterDel.policy.some(p=>p.repo==="owner/demo")).toBe(false);
@@ -439,6 +442,13 @@ describe("aglnk worker",()=>{
     const afterRenew=await database.prepare("SELECT exp,revoked FROM admin_sessions WHERE hash=?").bind(sessionHash).first<{exp:number;revoked:number|null}>();
     expect(afterRenew).not.toBeNull();
     expect(afterRenew!.exp).toBeGreaterThan(nowSec+29*86400);
+    await database.prepare("UPDATE admin_sessions SET exp=?,abs_exp=? WHERE hash=?").bind(nowSec+20,nowSec+35,sessionHash).run();
+    const nearAbs=await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie}});
+    expect(nearAbs.status).toBe(200);
+    const nearCookie=nearAbs.headers.get("Set-Cookie")??"";
+    const nearAge=Number(nearCookie.match(/Max-Age=(\d+)/)?.[1]??-1);
+    expect(nearAge).toBeGreaterThanOrEqual(1);
+    expect(nearAge).toBeLessThanOrEqual(35);
     await database.prepare("UPDATE admin_sessions SET exp=?,abs_exp=? WHERE hash=?").bind(nowSec+1000,nowSec-10,sessionHash).run();
     expect((await worker.dispatchFetch(origin+"/admin/api/state",{headers:{Cookie:adminCookie}})).status).toBe(401);
     const login2=await worker.dispatchFetch(origin+"/admin/api/login",{...post({key:admin}),headers:{"Content-Type":"application/json",Origin:origin}});

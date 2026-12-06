@@ -1,11 +1,14 @@
 import type { AdminState } from "./types";
 
+export type MutationOutcome = "synced" | "saved_stale" | "failed";
+
 export interface SessionSnapshot {
   booting: boolean;
   state: AdminState | null;
   working: boolean;
   error: string;
   lastUpdated: number | null;
+  stale: boolean;
 }
 
 export interface FetchResponseLike {
@@ -47,7 +50,8 @@ export const initialSessionSnapshot: SessionSnapshot = {
   state: null,
   working: false,
   error: "",
-  lastUpdated: null
+  lastUpdated: null,
+  stale: false
 };
 
 export function createAdminSessionController(options: SessionControllerOptions) {
@@ -57,6 +61,8 @@ export function createAdminSessionController(options: SessionControllerOptions) 
 
   let snapshot: SessionSnapshot = { ...initialSessionSnapshot };
   let gen = 0;
+  let stateSeq = 0;
+  let syncedSeq = 0;
   let pollAbort: AbortController | null = null;
 
   const patch = (partial: Partial<SessionSnapshot>) => {
@@ -67,6 +73,7 @@ export function createAdminSessionController(options: SessionControllerOptions) 
   const expireSession = (expectedGen: number, message: string) => {
     if (expectedGen !== gen) return;
     gen += 1;
+    stateSeq += 1;
     pollAbort?.abort();
     pollAbort = null;
     patch({
@@ -74,7 +81,8 @@ export function createAdminSessionController(options: SessionControllerOptions) 
       state: null,
       working: false,
       error: message,
-      lastUpdated: null
+      lastUpdated: null,
+      stale: false
     });
   };
 
@@ -103,8 +111,9 @@ export function createAdminSessionController(options: SessionControllerOptions) 
     return response;
   };
 
-  const load = async (silent = false) => {
+  const load = async (silent = false): Promise<"ok" | "superseded" | "failed"> => {
     const myGen = gen;
+    const reqSeq = stateSeq;
     pollAbort?.abort();
     const controller = new AbortController();
     pollAbort = controller;
@@ -112,11 +121,15 @@ export function createAdminSessionController(options: SessionControllerOptions) 
     try {
       const res = await api("state", myGen, undefined, "GET", controller.signal);
       const next = (await res.json()) as AdminState;
-      if (myGen !== gen || controller.signal.aborted) return;
-      patch({ state: next, lastUpdated: nowFn() });
+      if (myGen !== gen || controller.signal.aborted || reqSeq !== stateSeq) return "superseded";
+      stateSeq += 1;
+      syncedSeq = stateSeq;
+      patch({ state: next, lastUpdated: nowFn(), stale: false, error: "" });
+      return "ok";
     } catch (err) {
-      if (err instanceof SessionExpiredError || controller.signal.aborted || myGen !== gen) return;
-      patch({ error: err instanceof Error ? err.message : String(err) });
+      if (err instanceof SessionExpiredError || controller.signal.aborted || myGen !== gen) return "superseded";
+      patch({ error: err instanceof Error ? err.message : String(err), stale: true });
+      return "failed";
     } finally {
       if (!silent && myGen === gen) patch({ working: false });
     }
@@ -145,7 +158,9 @@ export function createAdminSessionController(options: SessionControllerOptions) 
       const stateRes = await api("state", myGen);
       const next = (await stateRes.json()) as AdminState;
       if (myGen !== gen) return;
-      patch({ state: next, lastUpdated: nowFn(), booting: false });
+      stateSeq += 1;
+      syncedSeq = stateSeq;
+      patch({ state: next, lastUpdated: nowFn(), booting: false, stale: false });
     } catch (err) {
       if (err instanceof SessionExpiredError || myGen !== gen) return;
       patch({ error: err instanceof Error ? err.message : String(err) });
@@ -170,9 +185,10 @@ export function createAdminSessionController(options: SessionControllerOptions) 
       }
       if (myGen !== gen) return;
       gen += 1;
+      stateSeq += 1;
       options.onClearInput?.();
       options.onNotice?.("");
-      patch({ state: null, working: false, error: "", lastUpdated: null, booting: false });
+      patch({ state: null, working: false, error: "", lastUpdated: null, booting: false, stale: false });
     } catch (err) {
       if (myGen !== gen) return;
       patch({
@@ -182,20 +198,38 @@ export function createAdminSessionController(options: SessionControllerOptions) 
     }
   };
 
-  const mutate = async (path: string, data?: object, method?: string, okMsg?: string) => {
+  const mutate = async (
+    path: string,
+    data?: object,
+    method?: string,
+    okMsg?: string
+  ): Promise<MutationOutcome> => {
     const myGen = gen;
     patch({ working: true, error: "" });
     try {
       await api(path, myGen, data, method);
-      if (myGen !== gen) return;
-      await load(true);
-      if (myGen === gen && okMsg) options.onNotice?.(okMsg);
     } catch (err) {
-      if (err instanceof SessionExpiredError || myGen !== gen) return;
+      if (err instanceof SessionExpiredError || myGen !== gen) return "failed";
       patch({ error: err instanceof Error ? err.message : String(err) });
-    } finally {
       if (myGen === gen) patch({ working: false });
+      return "failed";
     }
+    if (myGen !== gen) return "failed";
+    const postWriteSeq = ++stateSeq;
+    pollAbort?.abort();
+    const refreshResult = await load(true);
+    if (myGen !== gen) return "failed";
+    if (refreshResult === "ok" || syncedSeq > postWriteSeq) {
+      patch({ working: false, stale: false });
+      if (okMsg) options.onNotice?.(okMsg);
+      return "synced";
+    }
+    patch({
+      working: false,
+      stale: true,
+      error: "更改已保存，但刷新最新状态失败，页面显示可能已过期，请点击刷新。"
+    });
+    return "saved_stale";
   };
 
   const boot = () => {
@@ -212,7 +246,9 @@ export function createAdminSessionController(options: SessionControllerOptions) 
         if (myGen === gen && !controller.signal.aborted && res.ok) {
           const next = (await res.json()) as AdminState;
           if (myGen === gen && !controller.signal.aborted) {
-            patch({ state: next, lastUpdated: nowFn() });
+            stateSeq += 1;
+            syncedSeq = stateSeq;
+            patch({ state: next, lastUpdated: nowFn(), stale: false });
           }
         }
       } catch {
@@ -247,7 +283,10 @@ export function createAdminSessionController(options: SessionControllerOptions) 
         request: (path, data, method) => api(path, myGen, data, method),
         isCurrent,
         updateState: (updater) => {
-          if (isCurrent()) patch({ state: updater(snapshot.state) });
+          if (!isCurrent()) return;
+          stateSeq += 1;
+          pollAbort?.abort();
+          patch({ state: updater(snapshot.state) });
         },
         notify: (msg) => {
           if (isCurrent()) options.onNotice?.(msg);

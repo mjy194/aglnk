@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createAdminSessionController, initialSessionSnapshot, type SessionSnapshot } from "./session";
+import { createAdminSessionController, initialSessionSnapshot, type MutationOutcome, type SessionSnapshot } from "./session";
 import { createRoot } from "react-dom/client";
 import { appName } from "../src/model";
 import {
@@ -145,9 +145,9 @@ function WorkbenchView({
   selectedThread: string | null;
   setSelectedThread: (thread: string) => void;
   working: boolean;
-  onFail: (id: string, reason: string) => Promise<void>;
+  onFail: (id: string, reason: string) => Promise<MutationOutcome>;
   onDownloadArtifact: (row: ArtifactRow) => Promise<void>;
-  onDeleteArtifact: (id: string) => Promise<void>;
+  onDeleteArtifact: (id: string) => Promise<MutationOutcome>;
   onCopied: (msg: string) => void;
 }) {
   const [filter, setFilter] = useState<"all" | "active" | "failed">("all");
@@ -425,8 +425,8 @@ function WorkbenchView({
                                       className="btn btn-sm btn-danger-solid"
                                       disabled={working}
                                       onClick={async () => {
-                                        await onDeleteArtifact(a.id);
-                                        setDeletingArtId(null);
+                                        const outcome = await onDeleteArtifact(a.id);
+                                        if (outcome !== "failed") setDeletingArtId(null);
                                       }}
                                     >
                                       确认删除
@@ -472,8 +472,8 @@ function WorkbenchView({
                             className="btn btn-sm btn-danger-solid"
                             disabled={working}
                             onClick={async () => {
-                              await onFail(r.id, failReason.trim() || "管理员标记失败");
-                              setFailingId(null);
+                              const outcome = await onFail(r.id, failReason.trim() || "管理员标记失败");
+                              if (outcome !== "failed") setFailingId(null);
                             }}
                           >
                             确认标记失败
@@ -516,8 +516,8 @@ function ClientCard({
   lastSeenMs: number | null;
   isMostRecent: boolean;
   working: boolean;
-  onSaveAlias: (client: string, alias: string) => Promise<void>;
-  onRevoke: (client: string) => Promise<void>;
+  onSaveAlias: (client: string, alias: string) => Promise<MutationOutcome>;
+  onRevoke: (client: string) => Promise<MutationOutcome>;
   onCopied: (msg: string) => void;
 }) {
   const [editingAlias, setEditingAlias] = useState(false);
@@ -557,8 +557,8 @@ function ClientCard({
                 className="btn btn-sm btn-danger-solid"
                 disabled={working}
                 onClick={async () => {
-                  await onRevoke(client.id);
-                  setConfirmRevoke(false);
+                  const outcome = await onRevoke(client.id);
+                  if (outcome !== "failed") setConfirmRevoke(false);
                 }}
               >
                 确认撤销
@@ -581,8 +581,8 @@ function ClientCard({
           style={{ marginTop: 4 }}
           onSubmit={async e => {
             e.preventDefault();
-            await onSaveAlias(client.id, aliasDraft.trim());
-            setEditingAlias(false);
+            const outcome = await onSaveAlias(client.id, aliasDraft.trim());
+            if (outcome !== "failed") setEditingAlias(false);
           }}
         >
           <input
@@ -622,10 +622,10 @@ function ReposView({
 }: {
   state: AdminState;
   working: boolean;
-  onCreateRepo: (repo: string, description: string) => Promise<void>;
-  onUpdateRepo: (repo: string, description: string) => Promise<void>;
-  onDeleteRepo: (repo: string) => Promise<void>;
-  onSavePolicy: (client: string, repo: string, mode: "none" | PolicyMode) => Promise<void>;
+  onCreateRepo: (repo: string, description: string) => Promise<MutationOutcome>;
+  onUpdateRepo: (repo: string, description: string) => Promise<MutationOutcome>;
+  onDeleteRepo: (repo: string) => Promise<MutationOutcome>;
+  onSavePolicy: (client: string, repo: string, mode: "none" | PolicyMode) => Promise<MutationOutcome>;
   onCopied: (msg: string) => void;
 }) {
   const [query, setQuery] = useState("");
@@ -742,11 +742,13 @@ function ReposView({
                 e.preventDefault();
                 const target = newRepo.trim().toLowerCase();
                 if (!target) return;
-                await onCreateRepo(target, newDesc.trim());
-                setSelectedRepo(target);
-                setNewRepo("");
-                setNewDesc("");
-                setShowCreate(false);
+                const outcome = await onCreateRepo(target, newDesc.trim());
+                if (outcome !== "failed") {
+                  setSelectedRepo(target);
+                  setNewRepo("");
+                  setNewDesc("");
+                  setShowCreate(false);
+                }
               }}
             >
               <input
@@ -830,8 +832,8 @@ function ReposView({
                       className="btn btn-sm btn-danger-solid"
                       disabled={working}
                       onClick={async () => {
-                        await onDeleteRepo(activeRepo.repo);
-                        setConfirmDeleteRepo(null);
+                        const outcome = await onDeleteRepo(activeRepo.repo);
+                        if (outcome !== "failed") setConfirmDeleteRepo(null);
                       }}
                     >
                       确认删除（同时清空授权）
@@ -993,8 +995,8 @@ function AccessView({
   state: AdminState;
   working: boolean;
   onCreateGemini: (redirectUri: string, alias: string) => Promise<GeminiCredentials>;
-  onSaveAlias: (client: string, alias: string) => Promise<void>;
-  onRevoke: (client: string) => Promise<void>;
+  onSaveAlias: (client: string, alias: string) => Promise<MutationOutcome>;
+  onRevoke: (client: string) => Promise<MutationOutcome>;
   onCopied: (msg: string) => void;
 }) {
   const [showCreate, setShowCreate] = useState(false);
@@ -1256,7 +1258,7 @@ function DiagnosticsView({
   state: AdminState;
   working: boolean;
   onDownload: (row: ArtifactRow) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  onDelete: (id: string) => Promise<MutationOutcome>;
   onJumpThread: (requestId: string) => void;
   onCopied: (msg: string) => void;
 }) {
@@ -1389,8 +1391,8 @@ function DiagnosticsView({
                               className="btn btn-sm btn-danger-solid"
                               disabled={working}
                               onClick={async () => {
-                                await onDelete(a.id);
-                                setDeletingId(null);
+                                const outcome = await onDelete(a.id);
+                                if (outcome !== "failed") setDeletingId(null);
                               }}
                             >
                               确认删除
@@ -1424,7 +1426,7 @@ function DiagnosticsView({
 
 function App() {
   const [session, setSession] = useState<SessionSnapshot>(initialSessionSnapshot);
-  const { booting, state, working, error, lastUpdated } = session;
+  const { booting, state, working, error, lastUpdated, stale } = session;
   const [key, setKey] = useState("");
   const [view, setView] = useState<ViewId>("workbench");
   const [selectedThread, setSelectedThread] = useState<string | null>(null);
@@ -1681,7 +1683,10 @@ function App() {
               </button>
             ))}
           </nav>
-          {lastUpdated && <span className="meta-time">同步于 {formatTime(lastUpdated)}</span>}
+          <div className="meta-left">
+            {stale && <span className="badge badge-warn">数据可能已过期</span>}
+            {lastUpdated && <span className="meta-time">同步于 {formatTime(lastUpdated)}</span>}
+          </div>
         </div>
 
         {view === "workbench" && (

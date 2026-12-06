@@ -155,7 +155,7 @@ app.use("/admin/api/*",async(c,next)=>{
           "UPDATE admin_sessions SET exp=? WHERE hash=? AND revoked IS NULL AND exp=? AND exp>? AND abs_exp>? RETURNING exp",
           nextExp,session.hash,session.exp,t,t).first<{exp:number}>();
         if(renewed) {
-          c.header("Set-Cookie",adminCookieHeader(c.req.raw,session.token,Math.max(60,renewed.exp-t)));
+          c.header("Set-Cookie",adminCookieHeader(c.req.raw,session.token,Math.max(0,renewed.exp-t)));
         } else {
           const current=await stmt(c.env,"SELECT revoked FROM admin_sessions WHERE hash=?",session.hash).first<{revoked:number|null}>();
           if(!current||current.revoked!==null) return c.text("Unauthorized",401,privateHeaders);
@@ -248,26 +248,31 @@ app.post("/admin/api/repos/delete",async c=>{
   return c.json({ok:true,repo},200,privateHeaders);
 });
 app.post("/admin/api/policy",async c=>{
-  const a=z.object({client:z.string().min(1).max(500),repo:repoSchema,mode:z.enum(["none","read","write"])}).safeParse(await input(c.req.raw));
-  if(!a.success) return c.text("Invalid access rule",400);
+  const a=z.object({client:z.string().min(1).max(500),repo:repoSchema,mode:z.enum(["none","read","write"])}).strict().safeParse(await input(c.req.raw));
+  if(!a.success) return c.text("Invalid access rule",400,privateHeaders);
   const {client,repo,mode}=a.data;
   const normalizedRepo=repo.toLowerCase();
   const r=await stmt(c.env,"SELECT role FROM clients WHERE id=?",client).first<{role:string}>();
-  if(!r || await revoked(c.env,client)) return c.text("Active client required",400);
-  if(mode==="none") await stmt(c.env,"DELETE FROM policy WHERE client=? AND repo=?",client,normalizedRepo).run();
-  else await c.env.DB.batch([
-    stmt(c.env,"INSERT OR IGNORE INTO repos(repo,description,created) VALUES(?,NULL,?)",normalizedRepo,now()),
-    stmt(c.env,"INSERT INTO policy VALUES(?,?,?) ON CONFLICT(client,repo) DO UPDATE SET mode=excluded.mode",client,normalizedRepo,mode)
-  ]);
-  return c.json({ok:true});
+  if(!r || await revoked(c.env,client)) return c.text("Active client required",400,privateHeaders);
+  if(mode==="none") {
+    await stmt(c.env,"DELETE FROM policy WHERE client=? AND repo=?",client,normalizedRepo).run();
+    return c.json({ok:true},200,privateHeaders);
+  }
+  const res=await stmt(
+    c.env,
+    "INSERT INTO policy(client,repo,mode) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM repos WHERE repo=?) ON CONFLICT(client,repo) DO UPDATE SET mode=excluded.mode",
+    client,normalizedRepo,mode,normalizedRepo
+  ).run();
+  if(!res.meta.changes) return c.text("Repository not found",404,privateHeaders);
+  return c.json({ok:true},200,privateHeaders);
 });
 app.post("/admin/api/revoke",async c=>{
-  const a=z.object({client:z.string().min(1).max(500)}).safeParse(await input(c.req.raw));
-  if(!a.success || !await stmt(c.env,"SELECT 1 FROM clients WHERE id=?",a.data.client).first()) return c.text("Unknown client",400);
+  const a=z.object({client:z.string().min(1).max(500)}).strict().safeParse(await input(c.req.raw));
+  if(!a.success || !await stmt(c.env,"SELECT 1 FROM clients WHERE id=?",a.data.client).first()) return c.text("Unknown client",400,privateHeaders);
   await c.env.DB.batch([stmt(c.env,"INSERT OR IGNORE INTO revoked VALUES(?)",a.data.client),
     stmt(c.env,"DELETE FROM subscriptions WHERE owner=?",a.data.client),
     stmt(c.env,"DELETE FROM policy WHERE client=?",a.data.client)]);
-  return c.json({ok:true});
+  return c.json({ok:true},200,privateHeaders);
 });
 app.get("/admin/api/artifact/:id",async c=>{
   const id=uuid.safeParse(c.req.param("id"));

@@ -150,4 +150,111 @@ describe("admin session controller",()=>{
     expect(ctrl.getSnapshot().state).toBeNull();
     expect(notices.filter(Boolean)).toEqual([]);
   });
+
+  it("distinguishes write failure from saved-but-stale refresh failure",async()=>{
+    let failWrite=true;
+    let failRefresh=false;
+    const notices:string[]=[];
+    const fetchFn:FetchLike=async(input)=>{
+      if(input==="/admin/api/login") return jsonRes(200,{ok:true});
+      if(input==="/admin/api/state") return failRefresh?textRes(500,"state unavailable"):jsonRes(200,sampleState);
+      if(input==="/admin/api/repos") return failWrite?textRes(409,"仓库已存在。"):jsonRes(201,{ok:true});
+      return textRes(404,"Not found");
+    };
+    const ctrl=createAdminSessionController({fetchFn,onChange:()=>{},onNotice:m=>notices.push(m)});
+    await ctrl.login("valid-admin-key");
+
+    const failedOutcome=await ctrl.mutate("repos",{repo:"a/b"},"POST","已创建仓库");
+    expect(failedOutcome).toBe("failed");
+    expect(ctrl.getSnapshot().error).toBe("仓库已存在。");
+    expect(ctrl.getSnapshot().stale).toBe(false);
+    expect(notices).toEqual([]);
+
+    failWrite=false;
+    failRefresh=true;
+    const staleOutcome=await ctrl.mutate("repos",{repo:"a/c"},"POST","已创建仓库");
+    expect(staleOutcome).toBe("saved_stale");
+    expect(ctrl.getSnapshot().stale).toBe(true);
+    expect(ctrl.getSnapshot().error).toContain("已保存");
+    expect(notices).toEqual([]);
+
+    failRefresh=false;
+    const syncedOutcome=await ctrl.mutate("repos",{repo:"a/d"},"POST","已创建仓库");
+    expect(syncedOutcome).toBe("synced");
+    expect(ctrl.getSnapshot().stale).toBe(false);
+    expect(ctrl.getSnapshot().error).toBe("");
+    expect(notices).toEqual(["已创建仓库"]);
+  });
+
+  it("ignores in-flight poll response that started before a local state update",async()=>{
+    const pollGate=deferred<FetchResponseLike>();
+    let stateCalls=0;
+    const fetchFn:FetchLike=async(input)=>{
+      if(input==="/admin/api/login") return jsonRes(200,{ok:true});
+      if(input==="/admin/api/state"){
+        stateCalls+=1;
+        if(stateCalls===1) return jsonRes(200,sampleState);
+        return pollGate.promise;
+      }
+      if(input==="/admin/api/gemini-client") return jsonRes(201,{client_id:"cli_new",client_secret:"sec_new",alias:"New Gem"});
+      return textRes(404,"Not found");
+    };
+    const ctrl=createAdminSessionController({fetchFn,onChange:()=>{}});
+    await ctrl.login("valid-admin-key");
+
+    const pollPromise=ctrl.load(true);
+    await ctrl.runSessionAction(async({request,updateState})=>{
+      const res=await request("gemini-client",{redirect_uri:"https://oauth-redirect.googleusercontent.com/r/x"});
+      const creds=(await res.json()) as {client_id:string;alias:string|null};
+      updateState(curr=>curr?{...curr,clients:[...curr.clients,{id:creds.client_id,role:"gemini",alias:creds.alias,revoked:0}]}:curr);
+    });
+    expect(ctrl.getSnapshot().state?.clients.some(c=>c.id==="cli_new")).toBe(true);
+
+    // Resolve the older poll with empty clients; local update must remain intact.
+    pollGate.resolve(jsonRes(200,sampleState));
+    await pollPromise;
+    expect(ctrl.getSnapshot().state?.clients.some(c=>c.id==="cli_new")).toBe(true);
+  });
+
+  it("reports saved_stale when post-write refresh is superseded by a poll that has not succeeded",async()=>{
+    const firstRefresh=deferred<FetchResponseLike>();
+    const secondRefresh=deferred<FetchResponseLike>();
+    let stateCalls=0;
+    const notices:string[]=[];
+    const fetchFn:FetchLike=async(input)=>{
+      if(input==="/admin/api/login") return jsonRes(200,{ok:true});
+      if(input==="/admin/api/repos") return jsonRes(201,{ok:true});
+      if(input==="/admin/api/state"){
+        stateCalls+=1;
+        if(stateCalls===1) return jsonRes(200,sampleState);
+        if(stateCalls===2) return firstRefresh.promise;
+        return secondRefresh.promise;
+      }
+      return textRes(404,"Not found");
+    };
+    const ctrl=createAdminSessionController({fetchFn,onChange:()=>{},onNotice:m=>notices.push(m)});
+    await ctrl.login("valid-admin-key");
+
+    const mutPromise=ctrl.mutate("repos",{repo:"o/r"},"POST","已创建仓库");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(stateCalls).toBe(2);
+
+    // Overlapping auto-refresh aborts mutate's refresh before either completes.
+    const replacingPoll=ctrl.load(true);
+    expect(stateCalls).toBe(3);
+
+    // Resolve aborted first refresh; mutate must NOT report synced while replacing poll is pending.
+    firstRefresh.resolve(jsonRes(200,sampleState));
+    const outcome=await mutPromise;
+    expect(outcome).toBe("saved_stale");
+    expect(ctrl.getSnapshot().stale).toBe(true);
+    expect(notices).toEqual([]);
+
+    // Replacing poll fails with 503 -> view remains stale.
+    secondRefresh.resolve(textRes(503,"temporarily unavailable"));
+    await replacingPoll;
+    expect(ctrl.getSnapshot().stale).toBe(true);
+    expect(notices).toEqual([]);
+  });
 });
