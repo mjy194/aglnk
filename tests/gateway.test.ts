@@ -9,10 +9,10 @@ const origin="https://aglnk.example.test", callback="https://callback.example.te
 const admin="admin-key-".repeat(6), dotKey="dot-key-".repeat(6), gemKey="gemini-key-".repeat(6);
 const secretBytes=Buffer.alloc(32,9);
 let worker:Miniflare, dot:{id:string;access_token:string}, gem:{id:string;access_token:string}, other:{id:string;access_token:string};
-let webhookStatus=204;
+let webhookStatus=204, manifestConversionStatus=200;
 const deliveries:{eventId:string; data:{request_id:string;thread:string;kind:string}}[]=[];
 const githubCalls:string[]=[];
-let sentPermission:unknown, sentTree:unknown, onWebhook:(()=>Promise<void>)|undefined;
+let sentPermission:unknown, sentTree:unknown, onWebhook:(()=>Promise<void>)|undefined, onManifestConvert:(()=>Promise<void>)|undefined;
 const nonce=()=>randomUUID();
 const post=(value:unknown)=>({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(value)});
 const api=(path:string,value?:unknown,key=admin)=>worker.dispatchFetch(origin+"/admin/api/"+path,
@@ -91,6 +91,7 @@ async function drain() {
 }
 beforeAll(async()=>{
   const {privateKey}=generateKeyPairSync("rsa",{modulusLength:2048});
+  const pkcs1Pem=privateKey.export({format:"pem",type:"pkcs1"}).toString();
   worker=new Miniflare({unsafeTriggerHandlers:true,workers:[{name:"aglnk",modules:true,scriptPath:".deploy/index.js",compatibilityDate:"2025-09-15",compatibilityFlags:["nodejs_compat", "global_fetch_strictly_public"],
     d1Databases:["DB"],kvNamespaces:["OAUTH_KV"],r2Buckets:["ARTIFACTS"],
     serviceBindings:{ASSETS:async () => new Response("admin assets")},
@@ -101,6 +102,17 @@ beforeAll(async()=>{
       const url=new URL(req.url);
       if(url.host==="api.github.com"){
         githubCalls.push(req.method+" "+url.pathname);
+        if(url.pathname==="/app-manifests/manifest_empty_200/conversions" && req.method==="POST")
+          return new Response("",{status:200,headers:{"Content-Type":"application/json"}});
+        if(url.pathname==="/app-manifests/manifest_code_123/conversions" && req.method==="POST") {
+          if(onManifestConvert){const hook=onManifestConvert;onManifestConvert=undefined;await hook();}
+          if(manifestConversionStatus!==200) {
+            const st=manifestConversionStatus;
+            manifestConversionStatus=200;
+            return new Response("upstream error",{status:st});
+          }
+          return Response.json({id:2,slug:"aglnk-dev",name:"Aglnk Dev",html_url:"https://github.com/apps/aglnk-dev",pem:pkcs1Pem});
+        }
         if(url.pathname==="/app") return Response.json({id:2,slug:"aglnk-dev",name:"Aglnk Dev",html_url:"https://github.com/apps/aglnk-dev"});
         if(url.pathname==="/app/installations") return Response.json([{id:7,account:{login:"mjy194",type:"User"},html_url:"https://github.com/settings/installations/7",repository_selection:"selected"}]);
         if(url.pathname==="/app/installations/7") return Response.json({id:7,account:{login:"mjy194",type:"User"},html_url:"https://github.com/settings/installations/7",repository_selection:"selected"});
@@ -129,7 +141,7 @@ beforeAll(async()=>{
       return new Response(null,{status:webhookStatus});
     }
   }]});
-  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8"),await readFile("migrations/0006_repos.sql","utf8"),await readFile("migrations/0007_github_connection.sql","utf8")].join("\n");
+  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8"),await readFile("migrations/0006_repos.sql","utf8"),await readFile("migrations/0007_github_connection.sql","utf8"),await readFile("migrations/0008_github_app.sql","utf8")].join("\n");
   const database=await db();
   await database.batch(sql.split(";").map(s=>s.trim()).filter(Boolean).map(s=>database.prepare(s)));
   dot=await connect("dot"); gem=await connect("gemini"); other=await connect("gemini");
@@ -534,5 +546,76 @@ describe("aglnk worker",()=>{
     const discRes=await api("github/disconnect",{});
     expect(discRes.status).toBe(200);
     expect(await discRes.json()).toMatchObject({ok:true,github:{source:"env",installation_id:"7"}});
+
+    // GitHub App Manifest one-click creation + PKCS#1 auto-conversion + encrypted D1 storage
+    expect((await worker.dispatchFetch(origin+"/admin/github/manifest/callback?code=bad&state=bad",{redirect:"manual"})).status).toBe(400);
+    const manInit=await api("github/manifest",{name:"Aglnk Test"});
+    expect(manInit.status).toBe(200);
+    const {action_url,manifest}=await manInit.json() as {action_url:string;manifest:string};
+    const manState=new URL(action_url).searchParams.get("state")!;
+    expect(manState).toMatch(/^[0-9a-f]{32}$/);
+    expect(JSON.parse(manifest)).toMatchObject({name:"Aglnk Test",setup_url:origin+"/admin/github/callback",redirect_url:origin+"/admin/github/manifest/callback"});
+
+    const manCb=await worker.dispatchFetch(`${origin}/admin/github/manifest/callback?code=manifest_code_123&state=${manState}`,{redirect:"manual"});
+    expect(manCb.status).toBe(302);
+    expect(manCb.headers.get("Location")).toBe(`/admin?github_manifest_code=manifest_code_123&github_manifest_state=${manState}`);
+
+    expect((await api("github/manifest/complete",{code:"manifest_code_123",state:"0".repeat(32)})).status).toBe(400);
+    // Transient 503 must return 502 and revert D1 state to pending so retry succeeds
+    manifestConversionStatus=503;
+    expect((await api("github/manifest/complete",{code:"manifest_code_123",state:manState})).status).toBe(502);
+    // Different session scope cannot hijack another session's manifest state
+    const otherLogin=await worker.dispatchFetch(origin+"/admin/api/login",{...post({key:admin}),headers:{"Content-Type":"application/json",Origin:origin}});
+    const otherCookie=(otherLogin.headers.get("Set-Cookie")??"").split(";")[0];
+    expect((await worker.dispatchFetch(origin+"/admin/api/github/manifest/complete",{
+      ...post({code:"manifest_code_123",state:manState}),headers:{"Content-Type":"application/json",Origin:origin,Cookie:otherCookie}
+    })).status).toBe(400);
+    const manDone=await api("github/manifest/complete",{code:"manifest_code_123",state:manState});
+    expect(manDone.status).toBe(200);
+    const manDoneJson=await manDone.json() as {ok:boolean;github:{app_configured:boolean;app_source:string;app_id:string;app_slug:string;install_url:string;connected:boolean}};
+    expect(manDoneJson).toMatchObject({
+      ok:true,
+      github:{app_configured:true,app_source:"db",app_id:"2",app_slug:"aglnk-dev",install_url:"https://github.com/apps/aglnk-dev/installations/new",connected:false}
+    });
+    // Replay of one-time state must be rejected
+    expect((await api("github/manifest/complete",{code:"manifest_code_123",state:manState})).status).toBe(400);
+    // State endpoint must never leak private key material
+    const stateText=await (await api("state")).text();
+    expect(stateText.includes("PRIVATE KEY")).toBe(false);
+    // Signing JWT using the decrypted PKCS#1 key stored in D1 must succeed
+    expect((await api("github/installations")).status).toBe(200);
+    // Empty 200 JSON response must fail cleanly (502) and finalize state to failed (retry returns 400, not stuck 409)
+    const emptyInit=await (await api("github/manifest",{name:"Empty Test"})).json() as {action_url:string};
+    const emptyState=new URL(emptyInit.action_url).searchParams.get("state")!;
+    expect((await api("github/manifest/complete",{code:"manifest_empty_200",state:emptyState})).status).toBe(502);
+    expect((await api("github/manifest/complete",{code:"manifest_empty_200",state:emptyState})).status).toBe(400);
+
+    // Resetting managed app invalidates any in-flight/pending manifest so late completion cannot overwrite
+    const staleInit=await (await api("github/manifest",{name:"Stale Test"})).json() as {action_url:string};
+    const staleState=new URL(staleInit.action_url).searchParams.get("state")!;
+    const delApp=await api("github/app/delete",{});
+    expect(delApp.status).toBe(200);
+    expect(await delApp.json()).toMatchObject({ok:true,github:{app_source:"env",source:"env",installation_id:"7"}});
+    expect((await api("github/manifest/complete",{code:"manifest_code_123",state:staleState})).status).toBe(400);
+    const afterStale=await (await api("state")).json() as {github:{app_source:string}};
+    expect(afterStale.github.app_source).toBe("env");
+
+    // Converting manifest expires and is pruned by a newer manifest creation: old completion must return 409 without bumping version, and newer manifest must still succeed
+    const raceInitA=await (await api("github/manifest",{name:"Race A"})).json() as {action_url:string};
+    const raceStateA=new URL(raceInitA.action_url).searchParams.get("state")!;
+    let raceStateB="";
+    const database=await db();
+    onManifestConvert=async()=>{
+      await database.prepare("UPDATE github_manifest_states SET expires=0 WHERE status='converting'").run();
+      const raceInitB=await (await api("github/manifest",{name:"Race B"})).json() as {action_url:string};
+      raceStateB=new URL(raceInitB.action_url).searchParams.get("state")!;
+    };
+    expect((await api("github/manifest/complete",{code:"manifest_code_123",state:raceStateA})).status).toBe(409);
+    expect(((await (await api("state")).json()) as {github:{app_source:string}}).github.app_source).toBe("env");
+    expect(raceStateB).toMatch(/^[0-9a-f]{32}$/);
+    const raceDoneB=await api("github/manifest/complete",{code:"manifest_code_123",state:raceStateB});
+    expect(raceDoneB.status).toBe(200);
+    expect(await raceDoneB.json()).toMatchObject({ok:true,github:{app_source:"db",app_id:"2"}});
+    expect((await api("github/app/delete",{})).status).toBe(200);
   });
 });

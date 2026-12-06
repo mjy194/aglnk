@@ -68,12 +68,18 @@ export interface DeliveryRow {
 
 export interface GitHubConnectionStatus {
   app_configured: boolean;
+  app_source?: "db" | "env" | null;
+  app_id?: string | null;
+  app_name?: string | null;
+  app_slug: string | null;
+  app_html_url?: string | null;
+  install_url?: string | null;
+  can_manage_app?: boolean;
   connected: boolean;
   source: "db" | "env" | null;
   installation_id: string | null;
   account_login: string | null;
   account_type: string | null;
-  app_slug: string | null;
   html_url: string | null;
   updated: number | null;
 }

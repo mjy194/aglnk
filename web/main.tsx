@@ -618,6 +618,12 @@ function ReposView({
   working,
   pendingGithubInstallId,
   onClearPendingGithubInstall,
+  pendingGithubManifest,
+  onClearPendingGithubManifest,
+  onCreateGitHubManifest,
+  onCompleteGitHubManifest,
+  onSaveManualGitHubApp,
+  onDeleteGitHubApp,
   onFetchGitHubInstallations,
   onConnectGitHub,
   onDisconnectGitHub,
@@ -633,6 +639,12 @@ function ReposView({
   working: boolean;
   pendingGithubInstallId: string | null;
   onClearPendingGithubInstall: () => void;
+  pendingGithubManifest: { code: string; state: string } | null;
+  onClearPendingGithubManifest: () => void;
+  onCreateGitHubManifest: (name: string, org: string) => Promise<{ action_url: string; manifest: string }>;
+  onCompleteGitHubManifest: (code: string, state: string) => Promise<MutationOutcome>;
+  onSaveManualGitHubApp: (appId: string, privateKey: string) => Promise<MutationOutcome>;
+  onDeleteGitHubApp: () => Promise<MutationOutcome>;
   onFetchGitHubInstallations: () => Promise<GitHubInstallationsPayload>;
   onConnectGitHub: (installationId: string) => Promise<MutationOutcome>;
   onDisconnectGitHub: () => Promise<MutationOutcome>;
@@ -658,6 +670,14 @@ function ReposView({
   const [ghError, setGhError] = useState("");
   const [ghInstalls, setGhInstalls] = useState<GitHubInstallationsPayload | null>(null);
   const [manualInstId, setManualInstId] = useState("");
+  const [showAppSetup, setShowAppSetup] = useState(false);
+  const [manifestName, setManifestName] = useState("");
+  const [manifestOrg, setManifestOrg] = useState("");
+  const [manifestBusy, setManifestBusy] = useState(false);
+  const [manifestError, setManifestError] = useState("");
+  const [showManualApp, setShowManualApp] = useState(false);
+  const [manualAppId, setManualAppId] = useState("");
+  const [manualPem, setManualPem] = useState("");
   const [showGhImport, setShowGhImport] = useState(false);
   const [ghReposLoading, setGhReposLoading] = useState(false);
   const [ghReposError, setGhReposError] = useState("");
@@ -778,6 +798,29 @@ function ReposView({
     }
   }
 
+  async function handleStartManifest(e: React.FormEvent) {
+    e.preventDefault();
+    setManifestBusy(true);
+    setManifestError("");
+    try {
+      const { action_url, manifest } = await onCreateGitHubManifest(manifestName.trim(), manifestOrg.trim());
+      const form = document.createElement("form");
+      form.method = "POST";
+      form.action = action_url;
+      form.style.display = "none";
+      const field = document.createElement("input");
+      field.type = "hidden";
+      field.name = "manifest";
+      field.value = manifest;
+      form.appendChild(field);
+      document.body.appendChild(form);
+      form.submit();
+    } catch (err) {
+      setManifestError(err instanceof Error ? err.message : "无法发起一键创建 GitHub App。");
+      setManifestBusy(false);
+    }
+  }
+
   const pendingImportList = (ghRemoteRepos ?? []).filter(r => !r.already_added && selectedImports[r.repo]);
   const importBatch = pendingImportList.slice(0, 100);
 
@@ -806,19 +849,50 @@ function ReposView({
             </div>
             <p style={{ marginTop: 4 }}>
               {github?.app_configured
-                ? "通过 GitHub App 安装授权访问指定仓库；可在 GitHub 调整仓库范围后一键同步导入。"
-                : "请先在 Worker Secrets 中配置 GITHUB_APP_ID 与 GITHUB_PRIVATE_KEY（PKCS#8），再在此绑定安装。"}
+                ? `当前 App：${github.app_name ?? github.app_slug ?? (github.app_id ? `#${github.app_id}` : "已配置")}（${github.app_source === "db" ? "管理台加密托管" : "环境变量"}）；可在 GitHub 调整仓库范围后一键同步导入。`
+                : "点击右侧“一键创建 GitHub App”自动完成创建与私钥加密托管，无需手动配置 Worker Secrets。"}
             </p>
           </div>
           <div className="row-actions">
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={working || ghLoading || !github?.app_configured}
-              onClick={() => void handleLoadInstallations()}
-            >
-              {ghLoading ? "检测中..." : github?.connected ? "切换安装 / 测试连接" : "连接 GitHub"}
-            </button>
+            {!github?.app_configured ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={working || manifestBusy}
+                onClick={() => setShowAppSetup(v => !v)}
+              >
+                {showAppSetup ? "收起配置" : "一键创建 GitHub App"}
+              </button>
+            ) : (
+              <>
+                {!github.connected && github.install_url && (
+                  <a
+                    href={github.install_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn btn-sm btn-primary"
+                  >
+                    前往 GitHub 安装并选仓库 ↗
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn-sm ${github.connected || !github.install_url ? "btn-primary" : ""}`}
+                  disabled={working || ghLoading}
+                  onClick={() => void handleLoadInstallations()}
+                >
+                  {ghLoading ? "检测中..." : github.connected ? "切换安装 / 测试连接" : "绑定安装"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={working}
+                  onClick={() => setShowAppSetup(v => !v)}
+                >
+                  {showAppSetup ? "收起 App 设置" : "App 设置"}
+                </button>
+              </>
+            )}
             {github?.connected && (
               <button
                 type="button"
@@ -841,6 +915,114 @@ function ReposView({
             )}
           </div>
         </div>
+
+        {pendingGithubManifest && (
+          <div className="alert alert-ok" style={{ marginTop: 10 }}>
+            <span>检测到 GitHub App 创建回调，点击确认以加密保存 App ID 与私钥。</span>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={working}
+                onClick={async () => {
+                  const outcome = await onCompleteGitHubManifest(pendingGithubManifest.code, pendingGithubManifest.state);
+                  if (outcome !== "failed") onClearPendingGithubManifest();
+                }}
+              >
+                确认保存 App 凭据
+              </button>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={onClearPendingGithubManifest}>
+                忽略
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showAppSetup && (
+          <div className="panel-body" style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 10 }}>
+            {manifestError && <div className="alert alert-danger" style={{ marginBottom: 10 }}>{manifestError}</div>}
+            {!github?.can_manage_app ? (
+              <div className="meta-time">
+                当前未配置 <code>WEBHOOK_ENCRYPTION_KEY</code>（32 字节 Base64），无法在管理台加密保存私钥；请先配置该密钥或使用 Worker Secrets。
+              </div>
+            ) : (
+              <>
+                <form className="inline-form" style={{ marginBottom: 10, flexWrap: "wrap" }} onSubmit={handleStartManifest}>
+                  <input
+                    className="input"
+                    maxLength={34}
+                    placeholder="App 名称（可选，留空自动生成）"
+                    value={manifestName}
+                    onChange={e => setManifestName(e.target.value)}
+                  />
+                  <input
+                    className="input mono"
+                    maxLength={39}
+                    placeholder="GitHub 组织名（可选，个人账号留空）"
+                    value={manifestOrg}
+                    onChange={e => setManifestOrg(e.target.value)}
+                  />
+                  <button type="submit" className="btn btn-primary btn-sm" disabled={working || manifestBusy}>
+                    {manifestBusy ? "正在跳转 GitHub..." : "前往 GitHub 一键创建 ↗"}
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => setShowManualApp(v => !v)}>
+                    {showManualApp ? "收起手动填入" : "已有 App？手动填入"}
+                  </button>
+                  {github?.app_source === "db" && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      disabled={working}
+                      onClick={async () => {
+                        const outcome = await onDeleteGitHubApp();
+                        if (outcome !== "failed") setShowAppSetup(false);
+                      }}
+                    >
+                      重置管理台 App 凭据
+                    </button>
+                  )}
+                </form>
+
+                {showManualApp && (
+                  <form
+                    style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}
+                    onSubmit={async e => {
+                      e.preventDefault();
+                      const outcome = await onSaveManualGitHubApp(manualAppId.trim(), manualPem.trim());
+                      if (outcome !== "failed") {
+                        setManualAppId("");
+                        setManualPem("");
+                        setShowManualApp(false);
+                        setShowAppSetup(false);
+                      }
+                    }}
+                  >
+                    <input
+                      className="input mono"
+                      required
+                      placeholder="GitHub App ID（纯数字）"
+                      value={manualAppId}
+                      onChange={e => setManualAppId(e.target.value)}
+                    />
+                    <textarea
+                      className="input mono"
+                      rows={4}
+                      required
+                      placeholder="粘贴 GitHub App 私钥 PEM（直接支持 PKCS#1 与 PKCS#8，服务端自动加密存储）"
+                      value={manualPem}
+                      onChange={e => setManualPem(e.target.value)}
+                    />
+                    <div className="row-actions">
+                      <button type="submit" className="btn btn-primary btn-sm" disabled={working}>
+                        验证并加密保存
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         {pendingGithubInstallId && (
           <div className="alert alert-ok" style={{ marginTop: 10 }}>
@@ -1728,6 +1910,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [pendingGithubInstallId, setPendingGithubInstallId] = useState<string | null>(null);
+  const [pendingGithubManifest, setPendingGithubManifest] = useState<{ code: string; state: string } | null>(null);
 
   const flashNotice = useCallback((msg: string) => setNotice(msg), []);
 
@@ -1760,11 +1943,20 @@ function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const instId = params.get("github_installation_id");
+    const manCode = params.get("github_manifest_code");
+    const manState = params.get("github_manifest_state");
+    let handled = false;
     if (instId && /^\d{1,20}$/.test(instId)) {
       setPendingGithubInstallId(instId);
       setView("repos");
-      window.history.replaceState(null, "", window.location.pathname);
+      handled = true;
     }
+    if (manCode && manState && /^[A-Za-z0-9_-]{8,128}$/.test(manCode) && /^[0-9a-f]{32}$/.test(manState)) {
+      setPendingGithubManifest({ code: manCode, state: manState });
+      setView("repos");
+      handled = true;
+    }
+    if (handled) window.history.replaceState(null, "", window.location.pathname);
   }, []);
 
   useEffect(() => {
@@ -1887,6 +2079,15 @@ function App() {
     });
     if (!creds) throw new Error("登录状态已失效，请重新输入管理员密钥。");
     return creds;
+  }
+
+  async function handleCreateGitHubManifest(name: string, org: string): Promise<{ action_url: string; manifest: string }> {
+    const payload = await controllerRef.current!.runSessionAction(async ({ request }) => {
+      const response = await request("github/manifest", { ...(name ? { name } : {}), ...(org ? { org } : {}) });
+      return (await response.json()) as { action_url: string; manifest: string };
+    });
+    if (!payload) throw new Error("登录状态已失效，请重新输入管理员密钥。");
+    return payload;
   }
 
   async function handleFetchGitHubInstallations(): Promise<GitHubInstallationsPayload> {
@@ -2043,6 +2244,18 @@ function App() {
             working={working}
             pendingGithubInstallId={pendingGithubInstallId}
             onClearPendingGithubInstall={() => setPendingGithubInstallId(null)}
+            pendingGithubManifest={pendingGithubManifest}
+            onClearPendingGithubManifest={() => setPendingGithubManifest(null)}
+            onCreateGitHubManifest={handleCreateGitHubManifest}
+            onCompleteGitHubManifest={(code, stateStr) =>
+              mutate("github/manifest/complete", { code, state: stateStr }, "POST", "已保存 GitHub App 加密凭据，请继续安装授权仓库")
+            }
+            onSaveManualGitHubApp={(appId, privateKey) =>
+              mutate("github/app", { app_id: appId, private_key: privateKey }, "POST", "已验证并加密保存 GitHub App 凭据")
+            }
+            onDeleteGitHubApp={() =>
+              mutate("github/app/delete", {}, "POST", "已重置管理台 GitHub App 凭据")
+            }
             onFetchGitHubInstallations={handleFetchGitHubInstallations}
             onConnectGitHub={installationId =>
               mutate("github/connect", { installation_id: installationId }, "POST", "已连接 GitHub App 安装")

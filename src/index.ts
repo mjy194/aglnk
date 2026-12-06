@@ -5,9 +5,9 @@ import {appName,type Env,type Principal,Problem,b64,enc,equal,now,stmt,revoked} 
 import {mcp,bounded} from "./mcp";
 import {flush} from "./events";
 import {transfer} from "./artifacts";
-import {disconnectGitHubInstallation,getGitHubStatus,listAppInstallations,listInstallationRepos,repoSchema,verifyAndSaveInstallation} from "./github";
+import {completeGitHubManifest,createGitHubManifest,deleteManagedGitHubApp,disconnectGitHubInstallation,getGitHubStatus,listAppInstallations,listInstallationRepos,repoSchema,saveManualGitHubApp,verifyAndSaveInstallation} from "./github";
 
-const app=new Hono<{Bindings:Env}>();
+const app=new Hono<{Bindings:Env;Variables:{adminScope:string}}>();
 const html=(s:unknown)=>String(s).replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]!));
 const privateHeaders={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY"};
 const originMatches=(req:Request)=>req.headers.get("Origin")===new URL(req.url).origin;
@@ -142,9 +142,12 @@ app.use("/admin/api/*",async(c,next)=>{
   if(!strong(c.env.ADMIN_KEY)) return c.text("Unauthorized",401,privateHeaders);
   const auth=c.req.header("Authorization")??"";
   const bearerOk=auth.length<=300 && await equal(auth,"Bearer "+c.env.ADMIN_KEY);
-  if(!bearerOk) {
+  if(bearerOk) {
+    c.set("adminScope","bearer");
+  } else {
     const session=await verifyAdminSession(c.env,c.req.raw,c.env.ADMIN_KEY);
     if(!session) return c.text("Unauthorized",401,privateHeaders);
+    c.set("adminScope","session:"+session.hash);
     if(c.req.method!=="GET" && c.req.method!=="HEAD" && !originMatches(c.req.raw))
       return c.text("Origin mismatch",403,privateHeaders);
     const t=Math.floor(now()/1000);
@@ -237,6 +240,55 @@ app.post("/admin/api/repos/update",async c=>{
   if(!updated) return c.text("Repository not found",404,privateHeaders);
   return c.json({ok:true,repo,description},200,privateHeaders);
 });
+app.post("/admin/api/github/manifest",async c=>{
+  const parsed=z.object({
+    name:z.string().trim().max(34).refine(s=>s.length===0||/^[A-Za-z0-9 _-]+$/.test(s)).optional(),
+    org:z.string().trim().max(39).refine(s=>s.length===0||/^[A-Za-z0-9-]+$/.test(s)).optional()
+  }).strict().safeParse(await input(c.req.raw) ?? {});
+  if(!parsed.success) return c.text("App 名称或组织名格式无效。",400,privateHeaders);
+  try {
+    return c.json(await createGitHubManifest(c.env,parsed.data,c.get("adminScope")),200,privateHeaders);
+  } catch (err) {
+    if(err instanceof Problem) return c.text(err.message,err.code===-32015?503:502,privateHeaders);
+    throw err;
+  }
+});
+app.post("/admin/api/github/manifest/complete",async c=>{
+  const parsed=z.object({
+    code:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),
+    state:z.string().regex(/^[0-9a-f]{32}$/)
+  }).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success) return c.text("GitHub App 创建回调参数无效。",400,privateHeaders);
+  try {
+    const github=await completeGitHubManifest(c.env,parsed.data.code,parsed.data.state,c.get("adminScope"));
+    return c.json({ok:true,github},200,privateHeaders);
+  } catch (err) {
+    if(err instanceof Problem) return c.text(err.message,err.code===-32602?400:err.code===-32009?409:502,privateHeaders);
+    throw err;
+  }
+});
+app.post("/admin/api/github/app",async c=>{
+  let raw:string;
+  try {raw=await bounded(c.req.raw,16384);} catch {return c.text("Body too large",413,privateHeaders);}
+  let body:unknown=null;
+  try {body=JSON.parse(raw);} catch {return c.text("Invalid JSON",400,privateHeaders);}
+  const parsed=z.object({
+    app_id:z.string().trim().regex(/^\d{1,20}$/),
+    private_key:z.string().trim().min(64).max(12000)
+  }).strict().safeParse(body);
+  if(!parsed.success) return c.text("App ID 或私钥格式无效。",400,privateHeaders);
+  try {
+    const github=await saveManualGitHubApp(c.env,parsed.data.app_id,parsed.data.private_key);
+    return c.json({ok:true,github},200,privateHeaders);
+  } catch (err) {
+    if(err instanceof Problem) return c.text(err.message,err.code===-32602?400:err.code===-32015?503:502,privateHeaders);
+    throw err;
+  }
+});
+app.post("/admin/api/github/app/delete",async c=>{
+  const github=await deleteManagedGitHubApp(c.env);
+  return c.json({ok:true,github},200,privateHeaders);
+});
 app.get("/admin/api/github/installations",async c=>{
   try {
     return c.json(await listAppInstallations(c.env),200,privateHeaders);
@@ -252,7 +304,7 @@ app.post("/admin/api/github/connect",async c=>{
     const github=await verifyAndSaveInstallation(c.env,parsed.data.installation_id);
     return c.json({ok:true,github},200,privateHeaders);
   } catch (err) {
-    if(err instanceof Problem) return c.text(err.message,502,privateHeaders);
+    if(err instanceof Problem) return c.text(err.message,err.code===-32009?409:502,privateHeaders);
     throw err;
   }
 });
@@ -364,6 +416,13 @@ app.delete("/admin/api/artifact/:id",async c=>{
   return c.json({ok:true});
 });
 app.get("/",c=>c.redirect("/admin"));
+app.get("/admin/github/manifest/callback",c=>{
+  const code=c.req.query("code")??"", state=c.req.query("state")??"";
+  if(!/^[A-Za-z0-9_-]{8,128}$/.test(code) || !/^[0-9a-f]{32}$/.test(state))
+    return c.text("Invalid GitHub manifest callback",400,privateHeaders);
+  const qs=new URLSearchParams({github_manifest_code:code,github_manifest_state:state}).toString();
+  return new Response(null,{status:302,headers:{...privateHeaders,Location:`/admin?${qs}`}});
+});
 app.get("/admin/github/callback",c=>{
   const instId=c.req.query("installation_id")??"";
   if(!/^\d{1,20}$/.test(instId)) return c.text("Invalid GitHub installation_id",400,privateHeaders);
