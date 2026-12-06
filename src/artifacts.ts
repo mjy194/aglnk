@@ -1,17 +1,20 @@
 import {b64, enc, revoked, type Env, Problem, type Principal, now, stmt, unb64} from "./model";
 import {visible} from "./bridge";
 type Art={id:string;request:string;name:string;git_sha:string|null;bytes:number};
-export async function putArtifact(env:Env,p:Principal,a:{request_id:string;name:string;git_sha?:string;base64:string}) {
+export async function putArtifact(env:Env,p:Principal,a:{request_id:string;name:string;git_sha?:string;sha256?:string;base64:string}) {
   await visible(env,p,a.request_id);
   let bytes;
   try {bytes=unb64(a.base64);} catch {throw new Problem(-32602,"Invalid base64");}
   if(bytes.length>512*1024) throw new Problem(-32602,"MCP inline artifacts are limited to 512 KiB");
+  const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
+  if(a.sha256 && digest!==a.sha256.toLowerCase())
+    throw new Problem(-32602,`SHA-256 mismatch: expected ${a.sha256.toLowerCase()}, got ${digest}`);
   const id=crypto.randomUUID();
   await env.ARTIFACTS.put(id,bytes);
   try {
     await stmt(env,"INSERT INTO artifacts VALUES(?,?,?,?,?,?)",id,a.request_id,a.name,a.git_sha??null,bytes.length,now()).run();
   } catch (err) {await env.ARTIFACTS.delete(id);throw err;}
-  return {id,bytes:bytes.length};
+  return {id,bytes:bytes.length,sha256:digest};
 }
 export async function artifactMeta(env:Env,p:Principal,id:string) {
   const row=await stmt(env,"SELECT * FROM artifacts WHERE id=?",id).first<Art>();

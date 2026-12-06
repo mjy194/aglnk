@@ -7,6 +7,8 @@ import {
   type ArtifactRow,
   type ClientRow,
   type GeminiCredentials,
+  type GitHubInstallationsPayload,
+  type GitHubRemoteRepo,
   type PolicyMode,
   type PolicyRow,
   type RepoRow,
@@ -614,6 +616,13 @@ function ClientCard({
 function ReposView({
   state,
   working,
+  pendingGithubInstallId,
+  onClearPendingGithubInstall,
+  onFetchGitHubInstallations,
+  onConnectGitHub,
+  onDisconnectGitHub,
+  onFetchGitHubRepos,
+  onImportGitHubRepos,
   onCreateRepo,
   onUpdateRepo,
   onDeleteRepo,
@@ -622,6 +631,13 @@ function ReposView({
 }: {
   state: AdminState;
   working: boolean;
+  pendingGithubInstallId: string | null;
+  onClearPendingGithubInstall: () => void;
+  onFetchGitHubInstallations: () => Promise<GitHubInstallationsPayload>;
+  onConnectGitHub: (installationId: string) => Promise<MutationOutcome>;
+  onDisconnectGitHub: () => Promise<MutationOutcome>;
+  onFetchGitHubRepos: () => Promise<{ installation_id: string; total_count: number; repositories: GitHubRemoteRepo[] }>;
+  onImportGitHubRepos: (repos: { repo: string; description?: string }[]) => Promise<MutationOutcome>;
   onCreateRepo: (repo: string, description: string) => Promise<MutationOutcome>;
   onUpdateRepo: (repo: string, description: string) => Promise<MutationOutcome>;
   onDeleteRepo: (repo: string) => Promise<MutationOutcome>;
@@ -637,6 +653,17 @@ function ReposView({
   const [confirmDeleteRepo, setConfirmDeleteRepo] = useState<string | null>(null);
   const [addClientId, setAddClientId] = useState("");
   const [addMode, setAddMode] = useState<PolicyMode>("read");
+  const [showGhPanel, setShowGhPanel] = useState(false);
+  const [ghLoading, setGhLoading] = useState(false);
+  const [ghError, setGhError] = useState("");
+  const [ghInstalls, setGhInstalls] = useState<GitHubInstallationsPayload | null>(null);
+  const [manualInstId, setManualInstId] = useState("");
+  const [showGhImport, setShowGhImport] = useState(false);
+  const [ghReposLoading, setGhReposLoading] = useState(false);
+  const [ghReposError, setGhReposError] = useState("");
+  const [ghRemoteRepos, setGhRemoteRepos] = useState<GitHubRemoteRepo[] | null>(null);
+  const [ghTotalCount, setGhTotalCount] = useState(0);
+  const [selectedImports, setSelectedImports] = useState<Record<string, boolean>>({});
 
   const clientById = useMemo(() => {
     const map = new Map<string, ClientRow>();
@@ -714,8 +741,275 @@ function ReposView({
     return availableAgents[0]?.id ?? "";
   }, [addClientId, availableAgents]);
 
+  const github = state.github;
+  const setupCallbackUrl = `${window.location.origin}/admin/github/callback`;
+
+  async function handleLoadInstallations() {
+    setShowGhPanel(true);
+    setGhLoading(true);
+    setGhError("");
+    try {
+      const payload = await onFetchGitHubInstallations();
+      setGhInstalls(payload);
+    } catch (err) {
+      setGhError(err instanceof Error ? err.message : "无法读取 GitHub App 安装列表。");
+    } finally {
+      setGhLoading(false);
+    }
+  }
+
+  async function handleLoadRemoteRepos() {
+    setShowGhImport(true);
+    setGhReposLoading(true);
+    setGhReposError("");
+    try {
+      const payload = await onFetchGitHubRepos();
+      setGhRemoteRepos(payload.repositories);
+      setGhTotalCount(payload.total_count);
+      const nextSelected: Record<string, boolean> = {};
+      for (const item of payload.repositories) {
+        if (!item.already_added) nextSelected[item.repo] = true;
+      }
+      setSelectedImports(nextSelected);
+    } catch (err) {
+      setGhReposError(err instanceof Error ? err.message : "无法拉取 GitHub 仓库列表。");
+    } finally {
+      setGhReposLoading(false);
+    }
+  }
+
+  const pendingImportList = (ghRemoteRepos ?? []).filter(r => !r.already_added && selectedImports[r.repo]);
+  const importBatch = pendingImportList.slice(0, 100);
+
   return (
-    <div className="workbench">
+    <div>
+      <div className="panel" style={{ marginBottom: 14 }}>
+        <div className="panel-head">
+          <div>
+            <div className="meta-left" style={{ gap: 8 }}>
+              <h2 style={{ margin: 0 }}>GitHub App 连接</h2>
+              {github?.connected ? (
+                <span className="badge badge-ok">
+                  已连接{github.account_login ? ` · ${github.account_login}` : ""}
+                  {github.installation_id ? ` (#${github.installation_id})` : ""}
+                </span>
+              ) : github?.app_configured ? (
+                <span className="badge badge-warn">未绑定安装</span>
+              ) : (
+                <span className="badge badge-muted">未配置 App 凭据</span>
+              )}
+              {github?.source && (
+                <span className="badge badge-muted">
+                  {github.source === "db" ? "管理台绑定" : "环境变量"}
+                </span>
+              )}
+            </div>
+            <p style={{ marginTop: 4 }}>
+              {github?.app_configured
+                ? "通过 GitHub App 安装授权访问指定仓库；可在 GitHub 调整仓库范围后一键同步导入。"
+                : "请先在 Worker Secrets 中配置 GITHUB_APP_ID 与 GITHUB_PRIVATE_KEY（PKCS#8），再在此绑定安装。"}
+            </p>
+          </div>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={working || ghLoading || !github?.app_configured}
+              onClick={() => void handleLoadInstallations()}
+            >
+              {ghLoading ? "检测中..." : github?.connected ? "切换安装 / 测试连接" : "连接 GitHub"}
+            </button>
+            {github?.connected && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={working || ghReposLoading}
+                onClick={() => void handleLoadRemoteRepos()}
+              >
+                {ghReposLoading ? "拉取中..." : "从 GitHub 导入仓库"}
+              </button>
+            )}
+            {github?.source === "db" && (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={working}
+                onClick={() => void onDisconnectGitHub()}
+              >
+                断开绑定
+              </button>
+            )}
+          </div>
+        </div>
+
+        {pendingGithubInstallId && (
+          <div className="alert alert-ok" style={{ marginTop: 10 }}>
+            <span>检测到 GitHub App 安装回调（Installation #{pendingGithubInstallId}），是否绑定到当前管理台？</span>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={working}
+                onClick={async () => {
+                  const outcome = await onConnectGitHub(pendingGithubInstallId);
+                  if (outcome !== "failed") onClearPendingGithubInstall();
+                }}
+              >
+                确认绑定
+              </button>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={onClearPendingGithubInstall}>
+                忽略
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showGhPanel && (
+          <div className="panel-body" style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 10 }}>
+            {ghError && <div className="alert alert-danger" style={{ marginBottom: 10 }}>{ghError}</div>}
+            <div className="meta-left" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
+              <span className="meta-time">GitHub App Setup URL：</span>
+              <CopyChip value={setupCallbackUrl} label={setupCallbackUrl} onCopied={onCopied} />
+              {ghInstalls?.app.install_url && (
+                <a
+                  href={ghInstalls.app.install_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-sm"
+                >
+                  前往 GitHub 安装 / 调整仓库范围 ↗
+                </a>
+              )}
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowGhPanel(false)}>
+                收起
+              </button>
+            </div>
+
+            {ghInstalls && ghInstalls.installations.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
+                {ghInstalls.installations.map(inst => {
+                  const isCurrent = github?.installation_id === inst.id && github?.source === "db";
+                  return (
+                    <div key={inst.id} className="turn-head" style={{ padding: "8px 10px", border: "1px solid var(--border)", borderRadius: 8 }}>
+                      <div className="meta-left" style={{ gap: 8 }}>
+                        <strong>{inst.account_login ?? `Installation #${inst.id}`}</strong>
+                        {inst.account_type && <span className="badge badge-muted">{inst.account_type}</span>}
+                        <span className="mono meta-time">#{inst.id}</span>
+                        {inst.repository_selection && <span className="meta-time">· {inst.repository_selection}</span>}
+                      </div>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${isCurrent ? "" : "btn-primary"}`}
+                        disabled={working}
+                        onClick={async () => {
+                          const outcome = await onConnectGitHub(inst.id);
+                          if (outcome !== "failed") setShowGhPanel(false);
+                        }}
+                      >
+                        {isCurrent ? "重新验证" : "绑定此安装"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : ghInstalls ? (
+              <div className="meta-time" style={{ marginBottom: 10 }}>
+                尚未检测到该 GitHub App 的安装记录，请先点击上方按钮前往 GitHub 完成安装，再点击“连接 GitHub”刷新。
+              </div>
+            ) : null}
+
+            <form
+              className="inline-form"
+              onSubmit={async e => {
+                e.preventDefault();
+                const trimmed = manualInstId.trim();
+                if (!/^\d+$/.test(trimmed)) return;
+                const outcome = await onConnectGitHub(trimmed);
+                if (outcome !== "failed") {
+                  setManualInstId("");
+                  setShowGhPanel(false);
+                }
+              }}
+            >
+              <input
+                className="input mono"
+                placeholder="或手动输入 Installation ID（纯数字）"
+                value={manualInstId}
+                onChange={e => setManualInstId(e.target.value)}
+              />
+              <button type="submit" className="btn btn-sm" disabled={working || !/^\d+$/.test(manualInstId.trim())}>
+                手动绑定
+              </button>
+            </form>
+          </div>
+        )}
+
+        {showGhImport && (
+          <div className="panel-body" style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 10 }}>
+            <div className="turn-head" style={{ marginBottom: 8 }}>
+              <strong style={{ fontSize: 13 }}>
+                GitHub 已授权仓库{ghRemoteRepos ? `（${ghRemoteRepos.length}）` : ""}
+              </strong>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={working || importBatch.length === 0}
+                  onClick={async () => {
+                    const outcome = await onImportGitHubRepos(
+                      importBatch.map(r => ({ repo: r.repo, ...(r.description ? { description: r.description } : {}) }))
+                    );
+                    if (outcome !== "failed") {
+                      setShowGhImport(false);
+                      setGhRemoteRepos(null);
+                    }
+                  }}
+                >
+                  导入选中（{importBatch.length}）
+                </button>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowGhImport(false)}>
+                  收起
+                </button>
+              </div>
+            </div>
+            {ghReposError && <div className="alert alert-danger" style={{ marginBottom: 10 }}>{ghReposError}</div>}
+            {ghRemoteRepos && ghTotalCount > ghRemoteRepos.length && (
+              <div className="meta-time" style={{ marginBottom: 8 }}>
+                当前仅展示第一页前 {ghRemoteRepos.length} 个仓库（GitHub 授权总数 {ghTotalCount} 个），其余仓库可通过下方“+ 创建仓库”手动添加。
+              </div>
+            )}
+            {ghRemoteRepos && ghRemoteRepos.length === 0 && (
+              <div className="meta-time">当前安装下没有可访问的仓库，请在 GitHub App 设置中勾选仓库。</div>
+            )}
+            {ghRemoteRepos && ghRemoteRepos.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240, overflowY: "auto" }}>
+                {ghRemoteRepos.map(item => (
+                  <label
+                    key={item.repo}
+                    className="turn-head"
+                    style={{ padding: "6px 10px", border: "1px solid var(--border)", borderRadius: 8, cursor: item.already_added ? "default" : "pointer", opacity: item.already_added ? 0.65 : 1 }}
+                  >
+                    <div className="meta-left" style={{ gap: 8 }}>
+                      <input
+                        type="checkbox"
+                        disabled={item.already_added}
+                        checked={item.already_added || Boolean(selectedImports[item.repo])}
+                        onChange={e => setSelectedImports(prev => ({ ...prev, [item.repo]: e.target.checked }))}
+                      />
+                      <span className="mono" style={{ fontWeight: 600 }}>{item.repo}</span>
+                      <span className="badge badge-muted">{item.private ? "Private" : "Public"}</span>
+                      {item.description && <span className="meta-time">{item.description}</span>}
+                    </div>
+                    {item.already_added && <span className="badge badge-ok">已导入</span>}
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="workbench">
       <aside className="thread-pane">
         <div className="pane-head">
           <div className="turn-head" style={{ marginBottom: 8 }}>
@@ -980,6 +1274,7 @@ function ReposView({
           </>
         )}
       </section>
+      </div>
     </div>
   );
 }
@@ -1432,6 +1727,7 @@ function App() {
   const [selectedThread, setSelectedThread] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [pendingGithubInstallId, setPendingGithubInstallId] = useState<string | null>(null);
 
   const flashNotice = useCallback((msg: string) => setNotice(msg), []);
 
@@ -1460,6 +1756,16 @@ function App() {
   );
 
   useEffect(() => controllerRef.current!.boot(), []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const instId = params.get("github_installation_id");
+    if (instId && /^\d{1,20}$/.test(instId)) {
+      setPendingGithubInstallId(instId);
+      setView("repos");
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }, []);
 
   useEffect(() => {
     if (!autoRefresh || !state) return;
@@ -1581,6 +1887,32 @@ function App() {
     });
     if (!creds) throw new Error("登录状态已失效，请重新输入管理员密钥。");
     return creds;
+  }
+
+  async function handleFetchGitHubInstallations(): Promise<GitHubInstallationsPayload> {
+    const payload = await controllerRef.current!.runSessionAction(async ({ request }) => {
+      const response = await request("github/installations");
+      return (await response.json()) as GitHubInstallationsPayload;
+    });
+    if (!payload) throw new Error("登录状态已失效，请重新输入管理员密钥。");
+    return payload;
+  }
+
+  async function handleFetchGitHubRepos(): Promise<{
+    installation_id: string;
+    total_count: number;
+    repositories: GitHubRemoteRepo[];
+  }> {
+    const payload = await controllerRef.current!.runSessionAction(async ({ request }) => {
+      const response = await request("github/repos");
+      return (await response.json()) as {
+        installation_id: string;
+        total_count: number;
+        repositories: GitHubRemoteRepo[];
+      };
+    });
+    if (!payload) throw new Error("登录状态已失效，请重新输入管理员密钥。");
+    return payload;
   }
 
   async function handleDownload(row: ArtifactRow) {
@@ -1709,6 +2041,19 @@ function App() {
           <ReposView
             state={state}
             working={working}
+            pendingGithubInstallId={pendingGithubInstallId}
+            onClearPendingGithubInstall={() => setPendingGithubInstallId(null)}
+            onFetchGitHubInstallations={handleFetchGitHubInstallations}
+            onConnectGitHub={installationId =>
+              mutate("github/connect", { installation_id: installationId }, "POST", "已连接 GitHub App 安装")
+            }
+            onDisconnectGitHub={() =>
+              mutate("github/disconnect", {}, "POST", "已断开管理台 GitHub 绑定")
+            }
+            onFetchGitHubRepos={handleFetchGitHubRepos}
+            onImportGitHubRepos={repos =>
+              mutate("github/import-repos", { repos }, "POST", `已导入 ${repos.length} 个 GitHub 仓库`)
+            }
             onCreateRepo={(repo, description) =>
               mutate("repos", { repo, ...(description ? { description } : {}) }, "POST", "已创建仓库")
             }

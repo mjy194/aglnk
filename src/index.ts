@@ -1,11 +1,11 @@
 import {OAuthProvider, getOAuthApi, type OAuthProviderOptions} from "@cloudflare/workers-oauth-provider";
 import {Hono} from "hono";
 import {z} from "zod";
-import {appName,type Env,type Principal,b64,enc,equal,now,stmt,revoked} from "./model";
+import {appName,type Env,type Principal,Problem,b64,enc,equal,now,stmt,revoked} from "./model";
 import {mcp,bounded} from "./mcp";
 import {flush} from "./events";
 import {transfer} from "./artifacts";
-import {repoSchema} from "./github";
+import {disconnectGitHubInstallation,getGitHubStatus,listAppInstallations,listInstallationRepos,repoSchema,verifyAndSaveInstallation} from "./github";
 
 const app=new Hono<{Bindings:Env}>();
 const html=(s:unknown)=>String(s).replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]!));
@@ -180,7 +180,8 @@ app.get("/admin/api/state",async c=>{
     c.env.DB.prepare("SELECT state,COUNT(*) count FROM deliveries GROUP BY state")
   ]);
   const [clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries]=rows.map(r=>r.results);
-  return c.json({clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries});
+  const github=await getGitHubStatus(c.env);
+  return c.json({clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries,github});
 });
 async function input(req:Request) {try{return JSON.parse(await bounded(req,8192));}catch{return null;}}
 const geminiRedirect=z.string().trim().max(2048).refine(uri=>{
@@ -235,6 +236,59 @@ app.post("/admin/api/repos/update",async c=>{
   const updated=await stmt(c.env,"UPDATE repos SET description=? WHERE repo=? RETURNING repo",description,repo).first();
   if(!updated) return c.text("Repository not found",404,privateHeaders);
   return c.json({ok:true,repo,description},200,privateHeaders);
+});
+app.get("/admin/api/github/installations",async c=>{
+  try {
+    return c.json(await listAppInstallations(c.env),200,privateHeaders);
+  } catch (err) {
+    if(err instanceof Problem) return c.text(err.message,502,privateHeaders);
+    throw err;
+  }
+});
+app.post("/admin/api/github/connect",async c=>{
+  const parsed=z.object({installation_id:z.string().regex(/^\d{1,20}$/)}).strict().safeParse(await input(c.req.raw));
+  if(!parsed.success) return c.text("无效的 GitHub Installation ID。",400,privateHeaders);
+  try {
+    const github=await verifyAndSaveInstallation(c.env,parsed.data.installation_id);
+    return c.json({ok:true,github},200,privateHeaders);
+  } catch (err) {
+    if(err instanceof Problem) return c.text(err.message,502,privateHeaders);
+    throw err;
+  }
+});
+app.post("/admin/api/github/disconnect",async c=>{
+  const github=await disconnectGitHubInstallation(c.env);
+  return c.json({ok:true,github},200,privateHeaders);
+});
+app.get("/admin/api/github/repos",async c=>{
+  try {
+    return c.json(await listInstallationRepos(c.env),200,privateHeaders);
+  } catch (err) {
+    if(err instanceof Problem) return c.text(err.message,502,privateHeaders);
+    throw err;
+  }
+});
+app.post("/admin/api/github/import-repos",async c=>{
+  let raw:string;
+  try {raw=await bounded(c.req.raw,131072);} catch {return c.text("Body too large",413,privateHeaders);}
+  let body:unknown=null;
+  try {body=JSON.parse(raw);} catch {return c.text("Invalid JSON",400,privateHeaders);}
+  const parsed=z.object({
+    repos:z.array(z.object({repo:repoSchema,description:repoDescSchema.optional()}).strict()).min(1).max(100)
+  }).strict().safeParse(body);
+  if(!parsed.success) return c.text("导入仓库列表格式无效。",400,privateHeaders);
+  const created=now();
+  const seen=new Set<string>();
+  const stmts=[];
+  for(const item of parsed.data.repos) {
+    const repo=item.repo.toLowerCase();
+    if(seen.has(repo)) continue;
+    seen.add(repo);
+    stmts.push(stmt(c.env,"INSERT OR IGNORE INTO repos(repo,description,created) VALUES(?,?,?)",repo,item.description||null,created));
+  }
+  const results=await c.env.DB.batch(stmts);
+  const imported=results.reduce((n,r)=>n+(r.meta.changes?1:0),0);
+  return c.json({ok:true,imported,total:seen.size},200,privateHeaders);
 });
 app.post("/admin/api/repos/delete",async c=>{
   const parsed=z.object({repo:repoSchema}).strict().safeParse(await input(c.req.raw));
@@ -310,6 +364,11 @@ app.delete("/admin/api/artifact/:id",async c=>{
   return c.json({ok:true});
 });
 app.get("/",c=>c.redirect("/admin"));
+app.get("/admin/github/callback",c=>{
+  const instId=c.req.query("installation_id")??"";
+  if(!/^\d{1,20}$/.test(instId)) return c.text("Invalid GitHub installation_id",400,privateHeaders);
+  return new Response(null,{status:302,headers:{...privateHeaders,Location:`/admin?github_installation_id=${instId}`}});
+});
 app.get("/admin",c=>c.env.ASSETS.fetch(new Request(new URL("/index.html",c.req.url))));
 app.get("/assets/*",c=>c.env.ASSETS.fetch(c.req.raw));
 app.onError((_err,c)=>c.text("Internal error",500,privateHeaders));

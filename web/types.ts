@@ -66,6 +66,46 @@ export interface DeliveryRow {
   count: number;
 }
 
+export interface GitHubConnectionStatus {
+  app_configured: boolean;
+  connected: boolean;
+  source: "db" | "env" | null;
+  installation_id: string | null;
+  account_login: string | null;
+  account_type: string | null;
+  app_slug: string | null;
+  html_url: string | null;
+  updated: number | null;
+}
+
+export interface GitHubInstallationOption {
+  id: string;
+  account_login: string | null;
+  account_type: string | null;
+  html_url: string | null;
+  repository_selection: string | null;
+}
+
+export interface GitHubInstallationsPayload {
+  app: {
+    slug: string | null;
+    name: string | null;
+    html_url: string | null;
+    install_url: string | null;
+  };
+  installations: GitHubInstallationOption[];
+}
+
+export interface GitHubRemoteRepo {
+  repo: string;
+  full_name: string;
+  private: boolean;
+  description: string | null;
+  html_url: string | null;
+  default_branch: string | null;
+  already_added: boolean;
+}
+
 export interface AdminState {
   clients: ClientRow[];
   repos?: RepoRow[];
@@ -75,6 +115,7 @@ export interface AdminState {
   subscriptions: SubscriptionRow[];
   artifacts: ArtifactRow[];
   deliveries: DeliveryRow[];
+  github?: GitHubConnectionStatus;
 }
 
 export interface GeminiCredentials {

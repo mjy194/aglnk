@@ -116,8 +116,8 @@ export async function mcp(req:Request,env:Env,ctx:ExecutionContext,p:Principal) 
     register("report_result","Record a final result for a ready request.",
       z.object({id,status:z.enum(["done","failed"]),message}),false,a=>finish(env,p,a));
   }
-  register("artifact_put","Store an inline file in private R2; associate it with a request and optionally an exact commit SHA.",
-    z.object({request_id:id,name:z.string().min(1).max(150).regex(/^[^/\\\x00-\x1f]+$/),git_sha:z.string().regex(/^[0-9a-f]{40}$/).optional(),base64:z.string().max(699052)}),false,
+  register("artifact_put","Store an inline file in private R2; associate it with a request and optionally verify SHA-256 or an exact commit SHA.",
+    z.object({request_id:id,name:z.string().min(1).max(150).regex(/^[^/\\\x00-\x1f]+$/),git_sha:z.string().regex(/^[0-9a-f]{40}$/).optional(),sha256:z.string().regex(/^[0-9a-f]{64}$/i).optional(),base64:z.string().max(699052)}),false,
     a=>putArtifact(env,p,a));
   register("artifact_read","Read a private file as base64.",z.object({id}),true,a=>readArtifact(env,p,a.id));
   register("artifact_download_link","Create a private bearer link that expires in five minutes. Only share with an intended recipient.",

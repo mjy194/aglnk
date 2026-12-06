@@ -101,6 +101,14 @@ beforeAll(async()=>{
       const url=new URL(req.url);
       if(url.host==="api.github.com"){
         githubCalls.push(req.method+" "+url.pathname);
+        if(url.pathname==="/app") return Response.json({id:2,slug:"aglnk-dev",name:"Aglnk Dev",html_url:"https://github.com/apps/aglnk-dev"});
+        if(url.pathname==="/app/installations") return Response.json([{id:7,account:{login:"mjy194",type:"User"},html_url:"https://github.com/settings/installations/7",repository_selection:"selected"}]);
+        if(url.pathname==="/app/installations/7") return Response.json({id:7,account:{login:"mjy194",type:"User"},html_url:"https://github.com/settings/installations/7",repository_selection:"selected"});
+        if(url.pathname==="/app/installations/999") return new Response("Not Found",{status:404});
+        if(url.pathname==="/installation/repositories") return Response.json({total_count:2,repositories:[
+          {full_name:"mjy194/aglnk",private:false,description:"Agent link bridge",html_url:"https://github.com/mjy194/aglnk",default_branch:"main"},
+          {full_name:"mjy194/syle",private:true,description:"Hypervisor",html_url:"https://github.com/mjy194/syle",default_branch:"main"}
+        ]});
         if(url.pathname.endsWith("/installation"))return Response.json({id:7});
         if(url.pathname.endsWith("/access_tokens")){sentPermission=await req.json();return Response.json({token:"test-token"});}
         if(url.pathname.includes("/git/ref/heads/")) return Response.json({object:{sha:"a".repeat(40)}});
@@ -121,7 +129,7 @@ beforeAll(async()=>{
       return new Response(null,{status:webhookStatus});
     }
   }]});
-  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8"),await readFile("migrations/0006_repos.sql","utf8")].join("\n");
+  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8"),await readFile("migrations/0006_repos.sql","utf8"),await readFile("migrations/0007_github_connection.sql","utf8")].join("\n");
   const database=await db();
   await database.batch(sql.split(";").map(s=>s.trim()).filter(Boolean).map(s=>database.prepare(s)));
   dot=await connect("dot"); gem=await connect("gemini"); other=await connect("gemini");
@@ -260,7 +268,10 @@ describe("aglnk worker",()=>{
     const progress={id:r.id,report_key:nonce(),message:"looks good"};
     await tool(dot.access_token,"report_progress",progress);
     await tool(dot.access_token,"report_progress",progress);
-    const file=await tool(dot.access_token,"artifact_put",{request_id:r.id,name:"review.txt",git_sha:"a".repeat(40),base64:"b2s="});
+    const okSha=createHash("sha256").update("ok").digest("hex");
+    expect(await tool(dot.access_token,"artifact_put",{request_id:r.id,name:"bad.txt",sha256:"0".repeat(64),base64:"b2s="},true)).toContain("SHA-256 mismatch");
+    const file=await tool(dot.access_token,"artifact_put",{request_id:r.id,name:"review.txt",git_sha:"a".repeat(40),sha256:okSha,base64:"b2s="});
+    expect(file.sha256).toBe(okSha);
     expect((await tool(gem.access_token,"artifact_read",{id:file.id})).base64).toBe("b2s=");
     expect(await tool(other.access_token,"artifact_read",{id:file.id},true)).toBe("Request not found");
     await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"approved"});
@@ -467,5 +478,61 @@ describe("aglnk worker",()=>{
     expect(revokedRow!.exp).toBe(nowSec+28*86400);
     expect((await api("revoke",{client:gem.id})).status).toBe(200);
     expect((await rpc(gem.access_token,"tools/list")).status).toBe(403);
+  });
+
+  it("connects a GitHub App installation and imports repositories from the admin API",async()=>{
+    const badCb=await worker.dispatchFetch(origin+"/admin/github/callback?installation_id=abc",{redirect:"manual"});
+    expect(badCb.status).toBe(400);
+    const okCb=await worker.dispatchFetch(origin+"/admin/github/callback?installation_id=7",{redirect:"manual"});
+    expect(okCb.status).toBe(302);
+    expect(okCb.headers.get("Location")).toBe("/admin?github_installation_id=7");
+
+    const initState=await (await api("state")).json() as {github:{app_configured:boolean;connected:boolean;source:string|null;installation_id:string|null}};
+    expect(initState.github).toMatchObject({app_configured:true,connected:true,source:"env",installation_id:"7"});
+
+    const installsRes=await api("github/installations");
+    expect(installsRes.status).toBe(200);
+    expect(await installsRes.json()).toMatchObject({
+      app:{slug:"aglnk-dev",install_url:"https://github.com/apps/aglnk-dev/installations/new"},
+      installations:[{id:"7",account_login:"mjy194",account_type:"User"}]
+    });
+
+    expect((await api("github/connect",{installation_id:"not-a-number"})).status).toBe(400);
+    expect((await api("github/connect",{installation_id:"999"})).status).toBe(502);
+    const connRes=await api("github/connect",{installation_id:"7"});
+    expect(connRes.status).toBe(200);
+    expect(await connRes.json()).toMatchObject({
+      ok:true,
+      github:{app_configured:true,connected:true,source:"db",installation_id:"7",account_login:"mjy194",app_slug:"aglnk-dev"}
+    });
+
+    const reposRes=await api("github/repos");
+    expect(reposRes.status).toBe(200);
+    expect(await reposRes.json()).toMatchObject({
+      installation_id:"7",
+      total_count:2,
+      repositories:[
+        expect.objectContaining({repo:"mjy194/aglnk",already_added:false}),
+        expect.objectContaining({repo:"mjy194/syle",already_added:false})
+      ]
+    });
+
+    const importRes=await api("github/import-repos",{repos:[{repo:"mjy194/aglnk",description:"Agent link bridge"},{repo:"mjy194/syle"}]});
+    expect(importRes.status).toBe(200);
+    expect(await importRes.json()).toMatchObject({ok:true,imported:2,total:2});
+
+    const batch100=Array.from({length:100},(_,i)=>({repo:`mjy194/batch-${i+1}`,description:"测".repeat(200)}));
+    const import100=await api("github/import-repos",{repos:batch100});
+    expect(import100.status).toBe(200);
+    expect(await import100.json()).toMatchObject({ok:true,imported:100,total:100});
+    const batch101=Array.from({length:101},(_,i)=>({repo:`mjy194/over-${i+1}`}));
+    expect((await api("github/import-repos",{repos:batch101})).status).toBe(400);
+
+    const reposAfter=await (await api("github/repos")).json() as {repositories:{repo:string;already_added:boolean}[]};
+    expect(reposAfter.repositories.every(r=>r.already_added)).toBe(true);
+
+    const discRes=await api("github/disconnect",{});
+    expect(discRes.status).toBe(200);
+    expect(await discRes.json()).toMatchObject({ok:true,github:{source:"env",installation_id:"7"}});
   });
 });

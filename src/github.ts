@@ -1,5 +1,5 @@
 import {z} from "zod";
-import {b64, enc, unb64, stmt, type Env, type Principal, Problem} from "./model";
+import {b64, enc, unb64, now, stmt, type Env, type Principal, Problem} from "./model";
 
 const repoSchema=z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/).max(150).refine(s=>!s.split("/").some(x=>x==="."||x===".."));
 const ref=z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/).max(128).refine(s=>!s.includes("..")&&!s.includes("//")&&!s.endsWith("/"));
@@ -38,7 +38,7 @@ export const githubTools=[
 export {repoSchema};
 const base64url=(x:Uint8Array)=>b64(x).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
 const nullable=(v:unknown)=>v === undefined ? {} : v;
-async function githubRequest(endpoint:string,token:string,options:RequestInit={}) {
+async function githubRequest(endpoint:string,token:string,options:RequestInit={},maxBytes=100_000) {
   const response=await fetch("https://api.github.com"+endpoint,{...options,redirect:"manual",
     headers:{"Authorization":"Bearer "+token,"User-Agent":"aglnk","Accept":"application/vnd.github+json",
       "Content-Type":"application/json","X-GitHub-Api-Version":"2022-11-28",...options.headers},signal:AbortSignal.timeout(10000)});
@@ -53,15 +53,15 @@ async function githubRequest(endpoint:string,token:string,options:RequestInit={}
       const {value,done}=await reader.read();
       if(done) break;
       bytes+=value.length;
-      if(bytes>100_000) throw new Problem(-32020,"GitHub response is too large; use a smaller file or narrower query");
+      if(bytes>maxBytes) throw new Problem(-32020,"GitHub response is too large; use a smaller file or narrower query");
       output+=decoder.decode(value,{stream:true});
     }
     output+=decoder.decode();
   } finally {await reader?.cancel().catch(()=>{});}
   return (response.headers.get("content-type")?.includes("json") ? JSON.parse(output) : output) as unknown;
 }
-async function token(env:Env,repo:string,write:boolean,area:"contents"|"pull_requests"|"issues",search=false) {
-  if(!env.GITHUB_APP_ID || !env.GITHUB_INSTALLATION_ID || !/^\d+$/.test(env.GITHUB_INSTALLATION_ID) || !env.GITHUB_PRIVATE_KEY)
+async function signAppJwt(env:Env) {
+  if(!env.GITHUB_APP_ID || !env.GITHUB_PRIVATE_KEY)
     throw new Problem(-32020,"GitHub App not configured");
   const pem=env.GITHUB_PRIVATE_KEY.trim();
   if(!pem.startsWith("-----BEGIN PRIVATE KEY-----")) throw new Problem(-32020,"GitHub App key must be PKCS#8");
@@ -69,11 +69,145 @@ async function token(env:Env,repo:string,write:boolean,area:"contents"|"pull_req
     {name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["sign"]);
   const t=Math.floor(Date.now()/1000);
   const jwt=base64url(enc.encode(JSON.stringify({alg:"RS256",typ:"JWT"})))+"."+base64url(enc.encode(JSON.stringify({iat:t-60,exp:t+480,iss:env.GITHUB_APP_ID})));
-  const signed=jwt+"."+base64url(new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5",key,enc.encode(jwt))));
+  return jwt+"."+base64url(new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5",key,enc.encode(jwt))));
+}
+type StoredGitHubRow={installation_id:string;account_login:string|null;account_type:string|null;app_slug:string|null;html_url:string|null;updated:number};
+async function readStoredConnection(env:Env):Promise<StoredGitHubRow|null> {
+  return await stmt(env,"SELECT installation_id,account_login,account_type,app_slug,html_url,updated FROM github_connection WHERE id=1").first<StoredGitHubRow>();
+}
+async function resolveInstallationId(env:Env):Promise<{installationId:string;source:"db"|"env"}|null> {
+  const row=await readStoredConnection(env);
+  if(row && /^\d+$/.test(row.installation_id)) return {installationId:row.installation_id,source:"db"};
+  if(env.GITHUB_INSTALLATION_ID && /^\d+$/.test(env.GITHUB_INSTALLATION_ID)) return {installationId:env.GITHUB_INSTALLATION_ID,source:"env"};
+  return null;
+}
+export async function getGitHubStatus(env:Env) {
+  const appConfigured=Boolean(env.GITHUB_APP_ID && env.GITHUB_PRIVATE_KEY);
+  const row=await readStoredConnection(env);
+  if(row && /^\d+$/.test(row.installation_id)) {
+    return {
+      app_configured:appConfigured,
+      connected:appConfigured,
+      source:"db" as const,
+      installation_id:row.installation_id,
+      account_login:row.account_login,
+      account_type:row.account_type,
+      app_slug:row.app_slug,
+      html_url:row.html_url,
+      updated:row.updated
+    };
+  }
+  const envId=env.GITHUB_INSTALLATION_ID && /^\d+$/.test(env.GITHUB_INSTALLATION_ID) ? env.GITHUB_INSTALLATION_ID : null;
+  return {
+    app_configured:appConfigured,
+    connected:Boolean(appConfigured && envId),
+    source:envId ? ("env" as const) : null,
+    installation_id:envId,
+    account_login:null,
+    account_type:null,
+    app_slug:null,
+    html_url:null,
+    updated:null
+  };
+}
+export async function listAppInstallations(env:Env) {
+  const signed=await signAppJwt(env);
+  const [appInfo,rawInstalls]=await Promise.all([
+    githubRequest("/app",signed) as Promise<{slug?:string;name?:string;html_url?:string}>,
+    githubRequest("/app/installations?per_page=30",signed,{},250_000) as Promise<Array<{id:number;account?:{login?:string;type?:string};html_url?:string;repository_selection?:string}>>
+  ]);
+  const slug=appInfo.slug??null;
+  return {
+    app:{
+      slug,
+      name:appInfo.name??null,
+      html_url:appInfo.html_url??null,
+      install_url:slug?`https://github.com/apps/${encodeURIComponent(slug)}/installations/new`:null
+    },
+    installations:(Array.isArray(rawInstalls)?rawInstalls:[]).map(inst=>({
+      id:String(inst.id),
+      account_login:inst.account?.login??null,
+      account_type:inst.account?.type??null,
+      html_url:inst.html_url??null,
+      repository_selection:inst.repository_selection??null
+    }))
+  };
+}
+export async function verifyAndSaveInstallation(env:Env,installationId:string) {
+  if(!/^\d+$/.test(installationId)) throw new Problem(-32602,"Invalid installation ID");
+  const signed=await signAppJwt(env);
+  const [appInfo,inst]=await Promise.all([
+    githubRequest("/app",signed) as Promise<{slug?:string}>,
+    githubRequest("/app/installations/"+installationId,signed) as Promise<{id:number;account?:{login?:string;type?:string};html_url?:string}>
+  ]);
+  if(String(inst.id)!==installationId) throw new Problem(-32020,"Installation ID mismatch");
+  const updated=now();
+  await stmt(
+    env,
+    `INSERT INTO github_connection(id,installation_id,account_login,account_type,app_slug,html_url,updated)
+     VALUES(1,?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET
+       installation_id=excluded.installation_id,
+       account_login=excluded.account_login,
+       account_type=excluded.account_type,
+       app_slug=excluded.app_slug,
+       html_url=excluded.html_url,
+       updated=excluded.updated`,
+    installationId,
+    inst.account?.login??null,
+    inst.account?.type??null,
+    appInfo.slug??null,
+    inst.html_url??null,
+    updated
+  ).run();
+  return getGitHubStatus(env);
+}
+export async function disconnectGitHubInstallation(env:Env) {
+  await stmt(env,"DELETE FROM github_connection WHERE id=1").run();
+  return getGitHubStatus(env);
+}
+export async function listInstallationRepos(env:Env) {
+  const resolved=await resolveInstallationId(env);
+  if(!resolved) throw new Problem(-32020,"GitHub App installation not connected");
+  const signed=await signAppJwt(env);
+  const tokenRes=await githubRequest("/app/installations/"+resolved.installationId+"/access_tokens",signed,{
+    method:"POST",body:JSON.stringify({permissions:{metadata:"read"}})
+  }) as {token?:string};
+  if(!tokenRes.token) throw new Problem(-32020,"GitHub did not issue an installation token");
+  const data=await githubRequest("/installation/repositories?per_page=100",tokenRes.token,{},1_000_000) as {
+    total_count?:number;
+    repositories?:Array<{full_name?:string;private?:boolean;description?:string|null;html_url?:string;default_branch?:string}>;
+  };
+  const existingRows=(await stmt(env,"SELECT repo FROM repos").all<{repo:string}>()).results;
+  const existingSet=new Set(existingRows.map(r=>r.repo.toLowerCase()));
+  const repos=(Array.isArray(data.repositories)?data.repositories:[])
+    .filter(r=>typeof r.full_name==="string" && repoSchema.safeParse(r.full_name).success)
+    .map(r=>{
+      const normalized=r.full_name!.toLowerCase();
+      return {
+        repo:normalized,
+        full_name:r.full_name!,
+        private:Boolean(r.private),
+        description:r.description?r.description.replace(/[\r\n\x00-\x1f]+/g," ").trim().slice(0,200):null,
+        html_url:r.html_url??null,
+        default_branch:r.default_branch??null,
+        already_added:existingSet.has(normalized)
+      };
+    });
+  return {
+    installation_id:resolved.installationId,
+    total_count:typeof data.total_count==="number"?data.total_count:repos.length,
+    repositories:repos
+  };
+}
+async function token(env:Env,repo:string,write:boolean,area:"contents"|"pull_requests"|"issues",search=false) {
+  const resolved=await resolveInstallationId(env);
+  if(!resolved) throw new Problem(-32020,"GitHub App not configured");
+  const signed=await signAppJwt(env);
   // Verify installation ownership before requesting a single-repository token.
   const app=await githubRequest("/repos/"+repo+"/installation",signed) as {id:number};
-  if(String(app.id)!==env.GITHUB_INSTALLATION_ID) throw new Problem(-32020,"Repository is not in the configured installation");
-  const data=await githubRequest("/app/installations/"+env.GITHUB_INSTALLATION_ID+"/access_tokens",signed,{
+  if(String(app.id)!==resolved.installationId) throw new Problem(-32020,"Repository is not in the configured installation");
+  const data=await githubRequest("/app/installations/"+resolved.installationId+"/access_tokens",signed,{
     method:"POST",body:JSON.stringify({repositories:[repo.split("/")[1]],permissions:{[area]:write?"write":"read",...(search?{contents:"read"}:{})}})
   }) as {token?:string};
   if(!data.token) throw new Problem(-32020,"GitHub did not issue an installation token");
