@@ -289,6 +289,14 @@ describe("aglnk worker",()=>{
     await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"approved"});
     expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"done",result:"approved",progress:[{body:"looks good"}],artifacts:[{id:file.id}]});
     expect((await (await api("artifact/"+file.id)).text()).trim()).toBe("ok");
+    const badArtGet=await api("artifact/not-a-uuid");
+    expect(badArtGet.status).toBe(400);
+    expect(badArtGet.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(badArtGet.headers.get("X-Frame-Options")).toBe("DENY");
+    const badArtDel=await worker.dispatchFetch(origin+"/admin/api/artifact/not-a-uuid",{method:"DELETE",headers:{Authorization:"Bearer "+admin}});
+    expect(badArtDel.status).toBe(400);
+    expect(badArtDel.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(badArtDel.headers.get("X-Frame-Options")).toBe("DENY");
     expect((await ask("discussion",{parent:r.id})).thread).toBe(r.thread);
     const upload=await tool(dot.access_token,"artifact_upload_link",{request_id:r.id,name:"log.bin",bytes:3});
     const postFile=()=>worker.dispatchFetch(upload.url,{method:"PUT",headers:{"Content-Length":"3"},body:"abc"});

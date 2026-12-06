@@ -3,18 +3,18 @@
 在 Gemini 网页端提问，在 Dot 端接手，再把进度、答案或产物带回 Gemini。不做另一个聊天界面，不使用浏览器自动化，也不代替任一模型执行任务。
 
 ```
-Gemini ── OAuth + MCP ──┐                      ┌── D1：请求、权限和投递
+Gemini ── OAuth + MCP ──┐                      ┌── D1：请求、会话、仓库、权限和投递
                         ├── Aglnk Worker ──────┼── R2：私有产物
-Dot    ── OAuth + MCP ──┘                      └── GitHub App：可选、逐仓库授权
+Dot    ── OAuth + MCP ──┘                      └── GitHub App：可选、一键创建与逐仓库授权
                 ▲               │
                 └─ OpenAI Events┘
 ```
 
-- **讨论**：`ask_dot(kind=discussion)` 通知 Dot。Gemini 可按预计耗时传 `wait_seconds`，每次最多 20 秒。超时后，用同一个请求 ID 调 `get_result` 可再等。追问带 `parent`，沿用同一条讨论线。
-- **执行任务**：`ask_dot(kind=task)` 直接排队并通知已订阅的 Dot。Dot 按所有者已有的权限执行，并遵循执行端的确认规则。
-- **GitHub**：Dot 沿用自己的 GitHub 权限；Gemini 默认无仓库访问权。管理台可以按 OAuth 客户端和仓库授权只读或读写。读写包括源文件、分支、提交、diff、草稿 PR、Issues；Gemini 不能通过本服务直接合并 PR、强推或改 GitHub 工作流。
-- **产物**：R2 默认私有，按请求关联，并可附精确 commit SHA；小文件用 MCP，文件传输用五分钟链接（上传最高 8 MiB）。管理台可下载和删除。
-- **目前的验证**：Cloudflare 本地运行时里的 HTTP MCP、两路 OAuth、签名 webhook、D1、R2 和模拟 GitHub。尚未在真实 Gemini、Dot 或 GitHub App 上完成联调。
+- **讨论与任务**：`ask_dot(kind=discussion|task)` 支持可选单行 `title`，可按预计耗时传 `wait_seconds`（最多 20 秒），超时后用同一请求 ID 调 `get_result` 继续等待；追问带 `parent` 沿用同一讨论线。
+- **Agent 管理与身份感知**：管理台「Agent 管理」页支持签发私有 Gemini OAuth 客户端、查看 Dot 接入指引、为每个已接入的 Gemini/Dot 设置易记别名，MCP 客户端可通过只读工具 `whoami` 及 `get_request`/`get_result` 的 `client_alias` 感知别名。
+- **GitHub App 与仓库管理**：管理台「仓库管理」页支持**一键创建 GitHub App（Manifest）**（服务端自动兼容 PKCS#1/PKCS#8 并用 AES-256-GCM 加密存 D1，也兼容环境变量静态配置）、绑定安装、一键批量导入授权仓库，以及按仓库为 Gemini/Dot 分别授予只读或读写权限（默认拒绝，写操作限定在 `aglnk/*` 分支且禁止修改 `.github/*`）。
+- **私有产物与完整性校验**：R2 默认私有，按请求关联，支持附精确 commit SHA；`artifact_put` 支持可选 `sha256` 校验并回传摘要，大文件支持 5 分钟有效的直链（上传链接为一次性，最高 8 MiB；下载链接在有效期内可重复使用）。管理台可下载和删除。
+- **管理控制台**：深色开发者控制台，支持 `ADMIN_KEY` 登录与 30 天滑动过期（90 天绝对上限）HttpOnly D1 Session Cookie，含「协作工作台 / 仓库管理 / Agent 管理 / 产物与事件」四个视图。
 
 ## 本地运行
 
@@ -33,4 +33,4 @@ npm run dev
 
 ## 主要路径
 
-`src/mcp.ts` 定义工具；`src/bridge.ts` 管任务；`src/events.ts` 管订阅、签名和重试；`src/github.ts` 检查仓库授权；`src/artifacts.ts` 管私有对象；`src/index.ts` 装配 OAuth 和管理 API；`web/` 是 React 管理台。
+`src/mcp.ts` 定义工具；`src/bridge.ts` 管任务；`src/events.ts` 管订阅、签名和重试；`src/github.ts` 管 GitHub App 连接与仓库授权；`src/artifacts.ts` 管私有对象；`src/index.ts` 装配 OAuth、管理台会话与 API；`web/` 是 React 管理台。

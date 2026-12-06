@@ -382,10 +382,10 @@ app.post("/admin/api/revoke",async c=>{
 });
 app.get("/admin/api/artifact/:id",async c=>{
   const id=uuid.safeParse(c.req.param("id"));
-  if(!id.success) return c.text("Invalid artifact",400);
+  if(!id.success) return c.text("Invalid artifact",400,privateHeaders);
   const row=await stmt(c.env,"SELECT name FROM artifacts WHERE id=?",id.data).first<{name:string}>();
   const file=row&&await c.env.ARTIFACTS.get(id.data);
-  if(!file||!row) return c.text("Not found",404);
+  if(!file||!row) return c.text("Not found",404,privateHeaders);
   return new Response(file.body,{headers:{...privateHeaders,"Content-Type":"application/octet-stream",
     "Content-Disposition":"attachment; filename*=UTF-8''"+encodeURIComponent(row.name).replace(/'/g,"%27")}});
 });
@@ -410,10 +410,10 @@ app.post("/admin/api/request/:id/fail",async c=>{
 });
 app.delete("/admin/api/artifact/:id",async c=>{
   const id=uuid.safeParse(c.req.param("id"));
-  if(!id.success) return c.text("Invalid artifact",400);
+  if(!id.success) return c.text("Invalid artifact",400,privateHeaders);
   await c.env.ARTIFACTS.delete(id.data);
   await stmt(c.env,"DELETE FROM artifacts WHERE id=?",id.data).run();
-  return c.json({ok:true});
+  return c.json({ok:true},200,privateHeaders);
 });
 app.get("/",c=>c.redirect("/admin"));
 app.get("/admin/github/manifest/callback",c=>{
