@@ -178,8 +178,11 @@ app.get("/admin/api/state",async c=>{
     c.env.DB.prepare("SELECT id,role,alias,EXISTS(SELECT 1 FROM revoked WHERE client=id) revoked FROM clients"),
     c.env.DB.prepare("SELECT repo,description,created FROM repos ORDER BY repo ASC"),
     c.env.DB.prepare("SELECT * FROM policy"),
-    stmt(c.env,`SELECT r.id,r.client,r.thread,r.parent,r.kind,r.title,r.status,r.created,r.updated,r.body,r.result,r.automatic_wakes,
-      CASE WHEN r.status='queued' THEN EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) END AS wake_available,
+    stmt(c.env,`SELECT r.id,r.client,r.thread,r.parent,r.kind,r.title,
+      CASE WHEN r.status='failed' AND r.timed_out_at IS NOT NULL THEN 'timed_out' ELSE r.status END AS status,
+      r.created,r.updated,r.body,r.result,r.automatic_wakes,
+      CASE WHEN r.status='queued' OR (r.status='failed' AND r.timed_out_at IS NOT NULL)
+        THEN EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) END AS wake_available,
       CASE WHEN r.status='queued' AND r.wake_sent_at IS NOT NULL THEN 'sent'
       WHEN r.status='queued' THEN COALESCE((
         SELECT COALESCE(${currentDeliveryState},'pending') AS delivery_state FROM subscriptions s
@@ -411,7 +414,7 @@ app.post("/admin/api/request/:id/wake",async c=>{
   const outcome=await wakeRequest(c.env,id.data);
   switch(outcome) {
     case "missing": return c.text("请求不存在。",404,privateHeaders);
-    case "inactive": return c.text("只有排队中的请求可以重新唤醒。",409,privateHeaders);
+    case "inactive": return c.text("只有排队中或已超时的请求可以重新唤醒。",409,privateHeaders);
     case "unavailable": return c.text("当前没有可接收该请求的 Dot 订阅。",409,privateHeaders);
     case "cooldown": return c.text("刚刚已请求唤醒，请至少间隔一分钟。",429,privateHeaders);
   }

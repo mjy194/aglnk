@@ -327,7 +327,7 @@ describe("aglnk worker",()=>{
     }
     await database.prepare("UPDATE requests SET wake_at=0 WHERE id=?").bind(r.id).run();
     await drain();
-    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"failed",result:expect.stringContaining("仍未领取")});
+    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"timed_out",result:expect.stringContaining("仍未领取")});
     expect(deliveries.filter(d=>d.data.request_id===r.id)).toHaveLength(0);
   });
   it("keeps the first receipt and its full claim window when the subscription expires",async()=>{
@@ -399,7 +399,7 @@ describe("aglnk worker",()=>{
       await database.prepare("UPDATE requests SET wake_sent_at=0 WHERE id=?").bind(r.id).run();
       await drain();
     }
-    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"failed"});
+    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"timed_out"});
     await database.prepare("DELETE FROM subscriptions WHERE thread=?").bind(thread).run();
   });
   it("isolates new wake deliveries from matching late callbacks by the original Worker",async()=>{
@@ -526,7 +526,7 @@ describe("aglnk worker",()=>{
     expect(await tool(gem.access_token,"get_result",{id})).toMatchObject({status:"queued"});
     await database.prepare("UPDATE requests SET wake_sent_at=0 WHERE id=?").bind(id).run();
     await drain();
-    expect(await tool(gem.access_token,"get_result",{id})).toMatchObject({status:"failed"});
+    expect(await tool(gem.access_token,"get_result",{id})).toMatchObject({status:"timed_out"});
   });
   it("drains batches of unsent final wakes before any claim window can expire",async()=>{
     const database=await db(), thread=nonce(), queuedAt=Date.now()-120_000;
@@ -542,7 +542,7 @@ describe("aglnk worker",()=>{
     expect(observed.map(d=>d.eventId).sort()).toEqual(ids.map(id=>`evt_${id}_3`).sort());
     await database.prepare("UPDATE requests SET status='done' WHERE thread=?").bind(thread).run();
   },10000);
-  it("wakes at 30 seconds, one minute and five minutes, then fails if unclaimed",async()=>{
+  it("wakes at 30 seconds, one minute and five minutes, then times out if unclaimed",async()=>{
     expect((await (await subscribe()).json() as any).result.id).toMatch(/^sub_/);
     const r=await ask("task");
     const database=await db();
@@ -567,7 +567,7 @@ describe("aglnk worker",()=>{
     expect(state.requests).toContainEqual(expect.objectContaining({id:r.id,status:"queued",delivery_state:"sent",automatic_wakes:3}));
     await ageDelivery(35);
     await drain();
-    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"failed",result:expect.stringContaining("仍未领取")});
+    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"timed_out",result:expect.stringContaining("仍未领取")});
     expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:false});
     expect(new Set(observed().map(event=>event.eventId)).size).toBe(4);
     expect(observed().map(event=>event.data)).toEqual(Array(4).fill({request_id:r.id,thread:r.thread,kind:"task"}));
@@ -601,6 +601,36 @@ describe("aglnk worker",()=>{
     await drain();
     expect(deliveries.filter(d=>d.data.request_id===r.id)).toHaveLength(2);
     await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"handled"});
+  });
+  it("reopens a pickup timeout on the original request with a new wake budget",async()=>{
+    const request_key=nonce(), r=await ask("task",{request_key});
+    const database=await db();
+    await expect.poll(()=>database.prepare("SELECT wake_sent_at FROM requests WHERE id=?").bind(r.id).first("wake_sent_at"))
+      .toEqual(expect.any(Number));
+    await database.prepare(`UPDATE requests SET automatic_wakes=3,wake_sent_at=0,wake_at=0 WHERE id=?`).bind(r.id).run();
+    await drain();
+    expect(await tool(gem.access_token,"get_result",{id:r.id,wait_seconds:1}))
+      .toMatchObject({status:"timed_out",wait_timed_out:false});
+    expect(await tool(dot.access_token,"get_request",{id:r.id})).toMatchObject({status:"timed_out"});
+    expect(await ask("task",{request_key})).toMatchObject({id:r.id,status:"timed_out"});
+    expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:false});
+    expect(await tool(dot.access_token,"report_result",{id:r.id,status:"failed",message:"late"},true)).toContain("already closed");
+    const state=await (await api("state")).json() as {requests:unknown[]};
+    expect(state.requests).toContainEqual(expect.objectContaining({id:r.id,status:"timed_out",wake_available:1}));
+
+    const path=`request/${r.id}/wake`;
+    const responses=await Promise.all([api(path,{}),api(path,{})]);
+    expect(responses.map(res=>res.status).sort()).toEqual([202,429]);
+    await expect.poll(()=>database.prepare("SELECT state FROM wake_deliveries WHERE request=? AND generation=1")
+      .bind(r.id).first("state")).toBe("sent");
+    expect(await database.prepare("SELECT status,result,timed_out_at,automatic_wakes,wake_generation FROM requests WHERE id=?")
+      .bind(r.id).first()).toEqual({status:"queued",result:null,timed_out_at:null,automatic_wakes:0,wake_generation:1});
+    expect(await ask("task",{request_key})).toMatchObject({id:r.id,status:"queued"});
+    expect(deliveries.filter(d=>d.data.request_id===r.id).map(d=>d.eventId)).toEqual([`evt_${r.id}`,`evt_${r.id}_1`]);
+    expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:true});
+    await tool(dot.access_token,"report_result",{id:r.id,status:"failed",message:"Execution failed"});
+    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"failed",result:"Execution failed"});
+    expect((await api(path,{})).status).toBe(409);
   });
   it("skips due automatic wakes and pending transport retries after Dot claims the request",async()=>{
     expect((await (await subscribe()).json() as any).result.id).toMatch(/^sub_/);

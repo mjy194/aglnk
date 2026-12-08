@@ -129,21 +129,24 @@ export async function eventMethod(env:Env,p:Principal,method:string,params:unkno
 
 export async function wakeRequest(env:Env,id:string) {
   const t=now();
-  const scheduled=await stmt(env,`UPDATE requests AS r SET wake_generation=wake_generation+1,wake_at=?1,wake_sent_at=NULL
-    WHERE r.id=?2 AND r.status='queued' AND r.ready IS NOT NULL AND (r.wake_at IS NULL OR r.wake_at<=?3)
+  const scheduled=await stmt(env,`UPDATE requests AS r SET wake_generation=wake_generation+1,wake_at=?1,wake_sent_at=NULL,
+    automatic_wakes=CASE WHEN timed_out_at IS NOT NULL THEN 0 ELSE automatic_wakes END,
+    status='queued',result=NULL,timed_out_at=NULL,updated=?1
+    WHERE r.id=?2 AND (r.status='queued' OR (r.status='failed' AND r.timed_out_at IS NOT NULL))
+    AND r.ready IS NOT NULL AND (r.wake_at IS NULL OR r.wake_at<=?3)
     AND EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) RETURNING id`,t,id,t-minute).first();
   if(scheduled) return "scheduled";
-  const current=await stmt(env,`SELECT r.status,r.ready,
+  const current=await stmt(env,`SELECT r.status,r.ready,r.timed_out_at,
     EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) AS available
-    FROM requests r WHERE r.id=?2`,t,id).first<{status:string;ready:number|null;available:number}>();
+    FROM requests r WHERE r.id=?2`,t,id).first<{status:string;ready:number|null;timed_out_at:number|null;available:number}>();
   if(!current) return "missing";
-  if(current.status!=="queued"||current.ready===null) return "inactive";
+  if((current.status!=="queued" && !(current.status==="failed"&&current.timed_out_at!==null))||current.ready===null) return "inactive";
   if(!current.available) return "unavailable";
   return "cooldown";
 }
 
 async function scheduleAutomaticWakes(env:Env,t:number) {
-  await stmt(env,`UPDATE requests AS r SET status='failed',result=?2,updated=?1
+  await stmt(env,`UPDATE requests AS r SET status='failed',timed_out_at=?1,result=?2,updated=?1
     WHERE ${awaitingClaim} AND r.automatic_wakes>=?3 AND (${wakeDeadline})<=?1`,
     t,"Dot 在三次自动唤醒后仍未领取，任务已超时。",automaticWakeLimit).run();
   await stmt(env,`UPDATE requests SET wake_generation=wake_generation+1,wake_at=?1,wake_sent_at=NULL,automatic_wakes=automatic_wakes+1

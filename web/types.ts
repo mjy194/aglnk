@@ -1,6 +1,6 @@
 export type Role = "gemini" | "dot";
 export type RequestKind = "discussion" | "task";
-export type RequestStatus = "review" | "queued" | "running" | "done" | "failed" | "rejected";
+export type RequestStatus = "review" | "queued" | "running" | "done" | "failed" | "timed_out" | "rejected";
 export type PolicyMode = "read" | "write";
 export type DeliveryState = "pending" | "sent" | "dead";
 

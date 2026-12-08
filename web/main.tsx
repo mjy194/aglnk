@@ -32,6 +32,7 @@ const STATUS_META: Record<RequestStatus, { label: string; cls: string; pulse?: b
   running: { label: "执行中", cls: "badge-info", pulse: true },
   done: { label: "已完成", cls: "badge-ok" },
   failed: { label: "已失败", cls: "badge-danger" },
+  timed_out: { label: "已超时", cls: "badge-warn" },
   review: { label: "待审核", cls: "badge-muted" },
   rejected: { label: "已拒绝", cls: "badge-muted" }
 };
@@ -201,7 +202,7 @@ export function WorkbenchView({
               [
                 ["all", `全部会话 (${threads.length})`],
                 ["active", `进行中 (${threads.filter(t => t.hasActive).length})`],
-                ["failed", `含失败 (${threads.filter(t => t.hasFailed).length})`]
+                ["failed", `失败 / 超时 (${threads.filter(t => t.hasFailed).length})`]
               ] as const
             ).map(([id, label]) => (
               <button
@@ -314,7 +315,7 @@ export function WorkbenchView({
                         <span className="meta-time">{formatTime(r.created)}</span>
                       </div>
                       <div className="row-actions">
-                        {r.status === "queued" && (
+                        {(r.status === "queued" || r.status === "timed_out") && (
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -367,7 +368,7 @@ export function WorkbenchView({
                           </div>
                         </div>
                         <div
-                          className={`text-block result-block ${r.status === "failed" ? "failed" : ""} ${
+                          className={`text-block result-block ${r.status === "failed" || r.status === "timed_out" ? "failed" : ""} ${
                             isLongRes && !resOpen ? "clamped" : ""
                           }`}
                         >
@@ -2155,7 +2156,7 @@ function App() {
         first,
         artifactCount,
         hasActive: items.some(i => i.status === "queued" || i.status === "running"),
-        hasFailed: items.some(i => i.status === "failed"),
+        hasFailed: items.some(i => i.status === "failed" || i.status === "timed_out"),
         updatedAt
       });
     }
