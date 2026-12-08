@@ -3,11 +3,13 @@ import {Hono} from "hono";
 import {z} from "zod";
 import {appName,type Env,type Principal,Problem,b64,enc,equal,now,stmt,revoked} from "./model";
 import {mcp,bounded} from "./mcp";
-import {flush} from "./events";
+import {currentDeliveryState,eligibleSubscription,wakeRequest} from "./events";
+import {flushAndSchedule} from "./wake-scheduler";
 import {transfer} from "./artifacts";
 import {completeGitHubManifest,createGitHubManifest,deleteManagedGitHubApp,disconnectGitHubInstallation,getGitHubStatus,listAppInstallations,listInstallationRepos,repoSchema,saveManualGitHubApp,verifyAndSaveInstallation} from "./github";
 
 const app=new Hono<{Bindings:Env;Variables:{adminScope:string}}>();
+export {WakeScheduler} from "./wake-scheduler";
 const html=(s:unknown)=>String(s).replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]!));
 const privateHeaders={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY"};
 const originMatches=(req:Request)=>req.headers.get("Origin")===new URL(req.url).origin;
@@ -176,11 +178,20 @@ app.get("/admin/api/state",async c=>{
     c.env.DB.prepare("SELECT id,role,alias,EXISTS(SELECT 1 FROM revoked WHERE client=id) revoked FROM clients"),
     c.env.DB.prepare("SELECT repo,description,created FROM repos ORDER BY repo ASC"),
     c.env.DB.prepare("SELECT * FROM policy"),
-    c.env.DB.prepare("SELECT id,client,thread,parent,kind,title,status,created,updated,body,result FROM requests ORDER BY created DESC, id DESC LIMIT 50"),
+    stmt(c.env,`SELECT r.id,r.client,r.thread,r.parent,r.kind,r.title,r.status,r.created,r.updated,r.body,r.result,r.automatic_wakes,
+      CASE WHEN r.status='queued' THEN EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) END AS wake_available,
+      CASE WHEN r.status='queued' AND r.wake_sent_at IS NOT NULL THEN 'sent'
+      WHEN r.status='queued' THEN COALESCE((
+        SELECT COALESCE(${currentDeliveryState},'pending') AS delivery_state FROM subscriptions s
+        WHERE ${eligibleSubscription}
+        ORDER BY CASE delivery_state WHEN 'sent' THEN 0 WHEN 'dead' THEN 2 ELSE 1 END LIMIT 1
+      ),'unavailable') END AS delivery_state
+      FROM requests r ORDER BY r.created DESC,r.id DESC LIMIT 50`,now()),
     c.env.DB.prepare("SELECT id,request,report_key,body,created FROM reports WHERE request IN (SELECT id FROM requests ORDER BY created DESC, id DESC LIMIT 50) ORDER BY created DESC, rowid DESC LIMIT 200"),
     c.env.DB.prepare("SELECT id,owner,thread,expires FROM subscriptions ORDER BY expires DESC LIMIT 50"),
     c.env.DB.prepare("SELECT * FROM artifacts ORDER BY created DESC LIMIT 50"),
-    c.env.DB.prepare("SELECT state,COUNT(*) count FROM deliveries GROUP BY state"),
+    c.env.DB.prepare(`SELECT d.state,COUNT(*) count FROM request_deliveries d JOIN requests r ON r.id=d.request
+      WHERE d.generation=r.wake_generation AND (d.state!='pending' OR r.status='queued') GROUP BY d.state`),
     c.env.DB.prepare("SELECT status,COUNT(*) count FROM requests WHERE status IN ('queued','running') GROUP BY status")
   ]);
   const [clients,repos,policy,requests,reports,subscriptions,artifacts,deliveries,activeRows]=rows.map(r=>r.results);
@@ -394,6 +405,19 @@ app.get("/admin/api/artifact/:id",async c=>{
   return new Response(file.body,{headers:{...privateHeaders,"Content-Type":"application/octet-stream",
     "Content-Disposition":"attachment; filename*=UTF-8''"+encodeURIComponent(row.name).replace(/'/g,"%27")}});
 });
+app.post("/admin/api/request/:id/wake",async c=>{
+  const id=uuid.safeParse(c.req.param("id"));
+  if(!id.success) return c.text("请求 ID 无效。",400,privateHeaders);
+  const outcome=await wakeRequest(c.env,id.data);
+  switch(outcome) {
+    case "missing": return c.text("请求不存在。",404,privateHeaders);
+    case "inactive": return c.text("只有排队中的请求可以重新唤醒。",409,privateHeaders);
+    case "unavailable": return c.text("当前没有可接收该请求的 Dot 订阅。",409,privateHeaders);
+    case "cooldown": return c.text("刚刚已请求唤醒，请至少间隔一分钟。",429,privateHeaders);
+  }
+  c.executionCtx.waitUntil(flushAndSchedule(c.env,id.data).catch(()=>{}));
+  return c.json({ok:true},202,privateHeaders);
+});
 app.post("/admin/api/request/:id/fail",async c=>{
   const id=uuid.safeParse(c.req.param("id"));
   if(!id.success) return c.text("Invalid request",400,privateHeaders);
@@ -450,5 +474,5 @@ export default {
     if(new URL(request.url).origin!==env.PUBLIC_ORIGIN) return new Response("Use the configured origin",{status:421});
     return new OAuthProvider(oauthOptions(env)).fetch(request,env,ctx);
   },
-  scheduled:(_event,env,ctx)=>ctx.waitUntil(flush(env))
+  scheduled:(_event,env,ctx)=>ctx.waitUntil(flushAndSchedule(env))
 } satisfies ExportedHandler<Env>;

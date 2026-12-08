@@ -1,7 +1,49 @@
 import {z} from "zod";
-import {b64, enc, equal, type Env, type Principal, Problem, now, stmt, unb64} from "./model";
+import {automaticWakeIntervals, automaticWakeLimit, b64, enc, equal, type Env, type Principal, Problem, now, stmt, unb64} from "./model";
 
 const name = "request.ready";
+const minute = 60_000;
+const finalClaimWindow = 30_000;
+const deliveryTables = ["deliveries","wake_deliveries"] as const;
+type DeliveryTable = typeof deliveryTables[number];
+const queuedRequest = "r.status='queued' AND r.ready IS NOT NULL";
+export const eligibleSubscription = `s.expires>?1 AND (s.thread='' OR s.thread=r.thread)
+  AND NOT EXISTS(SELECT 1 FROM revoked WHERE client=s.owner OR client=r.client)`;
+const matchesGeneration = (table:DeliveryTable) => table==="deliveries"?"r.wake_generation=0":"r.wake_generation>0";
+// Keep queued requests on the outer side so SQLite probes only their current delivery rows.
+const currentDeliveryFrom = (table:DeliveryTable) => `FROM requests r
+  CROSS JOIN ${table} d INDEXED BY ${table}_request_generation
+  ON d.request=r.id AND d.generation=r.wake_generation`;
+const deliveryForGeneration = (query:(table:DeliveryTable)=>string) => `CASE WHEN r.wake_generation=0
+  THEN (${query("deliveries")}) ELSE (${query("wake_deliveries")}) END`;
+export const currentDeliveryState = deliveryForGeneration(table=>`SELECT d.state FROM ${table} d
+  WHERE d.subscription=s.id AND d.request=r.id AND d.generation=r.wake_generation`);
+const wakeDeadline = `COALESCE(r.wake_sent_at,r.wake_at,r.ready) + CASE r.automatic_wakes
+  ${automaticWakeIntervals.map((delay,index)=>`WHEN ${index} THEN ${delay}`).join(" ")}
+  ELSE ${finalClaimWindow} END`;
+const awaitingClaim = `${queuedRequest}
+  AND (r.wake_sent_at IS NOT NULL OR NOT EXISTS(
+    SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription} AND COALESCE(${currentDeliveryState},'pending')='pending'
+  ))`;
+const retryDeadline = deliveryForGeneration(table=>`SELECT MIN(MIN(d.next,s.expires))
+  FROM ${table} d INDEXED BY ${table}_request_generation JOIN subscriptions s ON s.id=d.subscription
+  WHERE d.request=r.id AND d.generation=r.wake_generation AND d.state='pending' AND ${eligibleSubscription}`);
+export const wakeAlarmQuery = `SELECT MIN(deadline) AS deadline FROM (
+  SELECT MIN(${wakeDeadline}) AS deadline FROM requests r WHERE ${awaitingClaim}
+  UNION ALL
+  SELECT MIN(${retryDeadline}) FROM requests r WHERE ${queuedRequest}
+  UNION ALL
+  SELECT ?1 WHERE EXISTS(
+    SELECT 1 FROM requests r JOIN subscriptions s ON ${eligibleSubscription}
+    WHERE ${queuedRequest} AND (${currentDeliveryState}) IS NULL
+  )
+)`;
+const dueDeliveriesQuery = deliveryTables.map(table=>`SELECT d.subscription,d.request,d.generation,d.attempts,s.url,s.secret,r.thread,r.kind,
+    d.next,r.ready,COALESCE(r.wake_at,r.ready) AS occurred_at
+  ${currentDeliveryFrom(table)} JOIN subscriptions s ON s.id=d.subscription
+  WHERE ${queuedRequest} AND ${matchesGeneration(table)} AND (?2 IS NULL OR r.id=?2)
+  AND d.state='pending' AND d.next<=?1 AND d.attempts<6 AND ${eligibleSubscription}`)
+  .join(" UNION ALL ")+" ORDER BY next,ready,subscription,request LIMIT 8";
 const invocation = z.object({
   name:z.literal(name),
   arguments:z.object({thread:z.string().uuid().optional()}).strict().default({}),
@@ -85,43 +127,84 @@ export async function eventMethod(env:Env,p:Principal,method:string,params:unkno
   return {id,cursor:null,truncated:false,refreshBefore:new Date(expiry).toISOString()};
 }
 
-export async function flush(env:Env) {
+export async function wakeRequest(env:Env,id:string) {
   const t=now();
-  await stmt(env,"DELETE FROM transfer_links WHERE expiry<=?",t).run();
-  await stmt(env,"DELETE FROM subscriptions WHERE expires<=?",t).run();
-  await stmt(env,"UPDATE deliveries SET state='dead' WHERE state='pending' AND next<=? AND attempts>=6",t).run();
-  await stmt(env,`INSERT OR IGNORE INTO deliveries(subscription,request,next,state)
-    SELECT s.id,r.id,?,'pending' FROM requests r JOIN subscriptions s
-    ON (s.thread='' OR s.thread=r.thread) AND s.expires>?
-    WHERE (r.status='queued' OR (r.status='running' AND s.since<=r.ready))
-    AND NOT EXISTS(SELECT 1 FROM revoked WHERE client=s.owner OR client=r.client)
-    AND NOT EXISTS(SELECT 1 FROM deliveries WHERE subscription=s.id AND request=r.id)
-    ORDER BY r.ready ASC, r.id ASC, s.id ASC LIMIT 50`,t,t).run();
-  const rows=await stmt(env,`SELECT d.subscription,d.request,d.attempts,s.url,s.secret,r.thread,r.kind,r.ready
-    FROM deliveries d JOIN subscriptions s ON s.id=d.subscription JOIN requests r ON r.id=d.request
-    WHERE d.state='pending' AND d.next<=? AND s.expires>? AND r.status IN ('queued','running')
-    AND NOT EXISTS(SELECT 1 FROM revoked WHERE client=s.owner OR client=r.client)
-    ORDER BY d.next ASC, r.ready ASC, d.subscription ASC, d.request ASC LIMIT 8`,t,t)
-    .all<{subscription:string;request:string;attempts:number;url:string;secret:string;thread:string;kind:string;ready:number}>();
+  const scheduled=await stmt(env,`UPDATE requests AS r SET wake_generation=wake_generation+1,wake_at=?1,wake_sent_at=NULL
+    WHERE r.id=?2 AND r.status='queued' AND r.ready IS NOT NULL AND (r.wake_at IS NULL OR r.wake_at<=?3)
+    AND EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) RETURNING id`,t,id,t-minute).first();
+  if(scheduled) return "scheduled";
+  const current=await stmt(env,`SELECT r.status,r.ready,
+    EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) AS available
+    FROM requests r WHERE r.id=?2`,t,id).first<{status:string;ready:number|null;available:number}>();
+  if(!current) return "missing";
+  if(current.status!=="queued"||current.ready===null) return "inactive";
+  if(!current.available) return "unavailable";
+  return "cooldown";
+}
+
+async function scheduleAutomaticWakes(env:Env,t:number) {
+  await stmt(env,`UPDATE requests AS r SET status='failed',result=?2,updated=?1
+    WHERE ${awaitingClaim} AND r.automatic_wakes>=?3 AND (${wakeDeadline})<=?1`,
+    t,"Dot 在三次自动唤醒后仍未领取，任务已超时。",automaticWakeLimit).run();
+  await stmt(env,`UPDATE requests SET wake_generation=wake_generation+1,wake_at=?1,wake_sent_at=NULL,automatic_wakes=automatic_wakes+1
+    WHERE id IN (
+      SELECT r.id FROM requests r WHERE ${awaitingClaim} AND r.automatic_wakes<?2
+      AND (${wakeDeadline})<=?1 ORDER BY r.ready,r.id LIMIT 50
+    )`,t,automaticWakeLimit).run();
+}
+
+export async function flush(env:Env,requestId:string|null=null) {
+  const t=now();
+  if(requestId===null) {
+    await env.DB.batch([
+      stmt(env,"DELETE FROM transfer_links WHERE expiry<=?",t),
+      stmt(env,"DELETE FROM subscriptions WHERE expires<=?",t),
+      ...deliveryTables.map(table=>stmt(env,`UPDATE ${table} SET state='dead' WHERE rowid IN (
+        SELECT d.rowid ${currentDeliveryFrom(table)} WHERE ${queuedRequest} AND ${matchesGeneration(table)}
+        AND d.state='pending' AND d.next<=? AND d.attempts>=6
+      )`,t))
+    ]);
+    await scheduleAutomaticWakes(env,t);
+  }
+  await env.DB.batch(deliveryTables.map(table=>stmt(env,`INSERT OR IGNORE INTO ${table}(subscription,request,next,state,generation)
+    SELECT s.id,r.id,?1,'pending',r.wake_generation FROM requests r JOIN subscriptions s ON ${eligibleSubscription}
+    WHERE ${queuedRequest} AND ${matchesGeneration(table)} AND (?2 IS NULL OR r.id=?2)
+    AND NOT EXISTS(SELECT 1 FROM ${table} WHERE subscription=s.id AND request=r.id AND generation=r.wake_generation)
+    ORDER BY r.ready,r.id,s.id LIMIT 50`,t,requestId)));
+  const rows=await stmt(env,dueDeliveriesQuery,t,requestId)
+    .all<{subscription:string;request:string;generation:number;attempts:number;url:string;secret:string;thread:string;kind:string;occurred_at:number}>();
   await Promise.all(rows.results.map(async r=>{
+    const table=r.generation===0?"deliveries":"wake_deliveries";
     // Each subscribe/renew seals with a fresh 96-bit IV, so s.secret uniquely versions the subscription snapshot.
-    const claimed=await stmt(env,`UPDATE deliveries SET next=?,attempts=attempts+1 WHERE subscription=? AND request=?
-      AND state='pending' AND next<=? AND attempts=?
-      AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND secret=? AND expires>?)`,
-      t+30000,r.subscription,r.request,t,r.attempts,r.subscription,r.secret,t).run();
+    const claimed=await stmt(env,`UPDATE ${table} SET next=?2,attempts=attempts+1
+      WHERE subscription=?3 AND request=?4 AND generation=?5 AND state='pending' AND next<=?1 AND attempts=?6
+      AND EXISTS(SELECT 1 FROM requests r JOIN subscriptions s ON s.id=?3
+        WHERE r.id=?4 AND r.status='queued' AND r.wake_generation=?5 AND s.secret=?7 AND ${eligibleSubscription})`,
+      t,t+30000,r.subscription,r.request,r.generation,r.attempts,r.secret).run();
     if (!claimed.meta.changes) return;
-    const eventId="evt_"+r.request;
+    const eventId=r.generation===0?"evt_"+r.request:`evt_${r.request}_${r.generation}`;
     let status=503;
     try {
       const response=await deliver(env,r.subscription,r.url,await unseal(env,r.subscription,r.secret),eventId,
-        {eventId,name,timestamp:new Date(r.ready).toISOString(),data:{request_id:r.request,thread:r.thread,kind:r.kind},cursor:null});
+        {eventId,name,timestamp:new Date(r.occurred_at).toISOString(),data:{request_id:r.request,thread:r.thread,kind:r.kind},cursor:null});
       status=response.status;
       await response.body?.cancel();
     } catch { /* retried by scheduler */ }
     const transient=[408,425,429].includes(status)||status>=500;
     const done=status>=200&&status<300, terminal=!transient||r.attempts>=5;
-    await stmt(env,`UPDATE deliveries SET state=?,next=? WHERE subscription=? AND request=? AND attempts=?
+    const finished=now();
+    const updateDelivery=stmt(env,`UPDATE ${table} SET state=?,next=?,sent_at=? WHERE subscription=? AND request=? AND generation=? AND attempts=?
       AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND secret=?)`,
-      done?"sent":terminal?"dead":"pending",now()+Math.min(3600000,30000*2**r.attempts),r.subscription,r.request,r.attempts+1,r.subscription,r.secret).run();
+      done?"sent":terminal?"dead":"pending",finished+30000*2**r.attempts,done?finished:null,
+      r.subscription,r.request,r.generation,r.attempts+1,r.subscription,r.secret);
+    if(done) {
+      // Keep the receipt when its subscription expires, and commit it with the delivery state.
+      await env.DB.batch([updateDelivery,stmt(env,`UPDATE requests SET wake_sent_at=?1
+        WHERE id=?2 AND wake_generation=?3 AND (wake_sent_at IS NULL OR wake_sent_at>?1)`,
+        finished,r.request,r.generation)]);
+    } else {
+      await updateDelivery.run();
+    }
   }));
+  return stmt(env,wakeAlarmQuery,now()).first<number>("deadline");
 }

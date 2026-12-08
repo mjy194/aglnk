@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAdminSessionController, initialSessionSnapshot, type MutationOutcome, type SessionSnapshot } from "./session";
 import { createRoot } from "react-dom/client";
-import { appName } from "../src/model";
+import { appName, automaticWakeLimit } from "../src/model";
 import {
   type AdminState,
   type ArtifactRow,
@@ -34,6 +34,12 @@ const STATUS_META: Record<RequestStatus, { label: string; cls: string; pulse?: b
   failed: { label: "已失败", cls: "badge-danger" },
   review: { label: "待审核", cls: "badge-muted" },
   rejected: { label: "已拒绝", cls: "badge-muted" }
+};
+const QUEUE_DELIVERY_LABEL = {
+  pending: "通知待投递 / 重试中",
+  sent: "通知已送达，等待 Dot 领取",
+  dead: "通知投递失败",
+  unavailable: "无可用的 Dot 订阅"
 };
 
 function CopyChip({ value, label, onCopied }: { value: string; label?: string; onCopied: (msg: string) => void }) {
@@ -127,7 +133,7 @@ function UnlockView({
   );
 }
 
-function WorkbenchView({
+export function WorkbenchView({
   threads,
   clientById,
   reportsByReq,
@@ -136,6 +142,7 @@ function WorkbenchView({
   setSelectedThread,
   working,
   onFail,
+  onWake,
   onDownloadArtifact,
   onDeleteArtifact,
   onCopied
@@ -148,6 +155,7 @@ function WorkbenchView({
   setSelectedThread: (thread: string) => void;
   working: boolean;
   onFail: (id: string, reason: string) => Promise<MutationOutcome>;
+  onWake: (id: string) => Promise<MutationOutcome>;
   onDownloadArtifact: (row: ArtifactRow) => Promise<void>;
   onDeleteArtifact: (id: string) => Promise<MutationOutcome>;
   onCopied: (msg: string) => void;
@@ -275,10 +283,10 @@ function WorkbenchView({
             </div>
 
             <div className="timeline">
-              {activeGroup.items.map((r, idx) => {
+              {activeGroup.items.slice().reverse().map((r, idx) => {
                 const meta = STATUS_META[r.status] ?? { label: r.status, cls: "badge-muted" };
                 const isActive = r.status === "queued" || r.status === "running";
-                const reports = reportsByReq.get(r.id) ?? [];
+                const reports = reportsByReq.get(r.id)?.slice().sort((a, b) => b.created - a.created) ?? [];
                 const arts = artifactsByReq.get(r.id) ?? [];
                 const isLongBody = r.body.length > 260;
                 const isLongRes = (r.result?.length ?? 0) > 260;
@@ -289,17 +297,34 @@ function WorkbenchView({
                   <article key={r.id} className="turn-card">
                     <div className="turn-head">
                       <div className="meta-left">
-                        <span className="badge badge-muted">第 {idx + 1} 轮</span>
+                        <span className="badge badge-muted">第 {activeGroup.items.length - idx} 轮</span>
                         <span className={`badge ${meta.cls}`}>
                           {meta.pulse && <span className="pulse-dot" />}
                           {meta.label}
                         </span>
+                        {r.status === "queued" && r.delivery_state && (
+                          <span className="badge badge-muted">{QUEUE_DELIVERY_LABEL[r.delivery_state]}</span>
+                        )}
+                        {r.status === "queued" && r.automatic_wakes === automaticWakeLimit && (
+                          <span className="badge badge-warn">自动补发次数已用完</span>
+                        )}
                         <span className="badge badge-muted">{r.kind === "task" ? "任务" : "讨论"}</span>
                         {r.title?.trim() && r.title.trim() !== activeGroup.title && <span className="badge badge-muted">{r.title.trim()}</span>}
                         <CopyChip value={r.id} label={`#${shortId(r.id)}`} onCopied={onCopied} />
                         <span className="meta-time">{formatTime(r.created)}</span>
                       </div>
                       <div className="row-actions">
+                        {r.status === "queued" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={working || r.wake_available === 0 || r.delivery_state === "unavailable"}
+                            title={r.wake_available === 0 ? "当前无可用的 Dot 订阅" : undefined}
+                            onClick={() => void onWake(r.id)}
+                          >
+                            重新唤醒
+                          </button>
+                        )}
                         {isActive && failingId !== r.id && (
                           <button
                             type="button"
@@ -315,51 +340,6 @@ function WorkbenchView({
                         )}
                       </div>
                     </div>
-
-                    <div>
-                      <div className="block-bar">
-                        <span className="block-label">Gemini 发起</span>
-                        <div className="row-actions">
-                          {isLongBody && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              onClick={() => setExpanded(p => ({ ...p, [`b:${r.id}`]: !p[`b:${r.id}`] }))}
-                            >
-                              {bodyOpen ? "收起" : "展开全文"}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={async () => {
-                              if (await copyText(r.body)) onCopied("已复制请求正文");
-                            }}
-                          >
-                            复制
-                          </button>
-                        </div>
-                      </div>
-                      <div className={`text-block ${isLongBody && !bodyOpen ? "clamped" : ""}`}>{r.body}</div>
-                    </div>
-
-                    {reports.length > 0 && (
-                      <div>
-                        <div className="block-bar">
-                          <span className="block-label">Dot 进度汇报（{reports.length}）</span>
-                        </div>
-                        <div className="progress-list">
-                          {reports.map(rep => (
-                            <div key={rep.id} className="progress-row">
-                              <span>{rep.body}</span>
-                              <span className="meta-time" style={{ whiteSpace: "nowrap" }}>
-                                {formatTime(rep.created)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
 
                     {r.result && (
                       <div>
@@ -395,6 +375,51 @@ function WorkbenchView({
                         </div>
                       </div>
                     )}
+
+                    {reports.length > 0 && (
+                      <div>
+                        <div className="block-bar">
+                          <span className="block-label">Dot 进度汇报（{reports.length}）</span>
+                        </div>
+                        <div className="progress-list">
+                          {reports.map(rep => (
+                            <div key={rep.id} className="progress-row">
+                              <span>{rep.body}</span>
+                              <span className="meta-time" style={{ whiteSpace: "nowrap" }}>
+                                {formatTime(rep.created)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="block-bar">
+                        <span className="block-label">Gemini 发起</span>
+                        <div className="row-actions">
+                          {isLongBody && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              onClick={() => setExpanded(p => ({ ...p, [`b:${r.id}`]: !p[`b:${r.id}`] }))}
+                            >
+                              {bodyOpen ? "收起" : "展开全文"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={async () => {
+                              if (await copyText(r.body)) onCopied("已复制请求正文");
+                            }}
+                          >
+                            复制
+                          </button>
+                        </div>
+                      </div>
+                      <div className={`text-block ${isLongBody && !bodyOpen ? "clamped" : ""}`}>{r.body}</div>
+                    </div>
 
                     {arts.length > 0 && (
                       <div>
@@ -2093,7 +2118,6 @@ function App() {
       list.push(rep);
       map.set(rep.request, list);
     }
-    for (const list of map.values()) list.sort((a, b) => a.created - b.created);
     return map;
   }, [state?.reports]);
 
@@ -2353,6 +2377,7 @@ function App() {
             setSelectedThread={setSelectedThread}
             working={working}
             onFail={(id, reason) => mutate(`request/${id}/fail`, { reason }, "POST", "已将请求标记为失败")}
+            onWake={id => mutate(`request/${id}/wake`, undefined, "POST", "已请求重新唤醒 Dot")}
             onDownloadArtifact={handleDownload}
             onDeleteArtifact={id => mutate(`artifact/${id}`, undefined, "DELETE", "已永久删除产物")}
             onCopied={flashNotice}

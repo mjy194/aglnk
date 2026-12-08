@@ -35,6 +35,9 @@ export interface RequestRow {
   updated: number;
   body: string;
   result: string | null;
+  delivery_state?: DeliveryState | "unavailable" | null;
+  wake_available?: 0 | 1 | null;
+  automatic_wakes?: number;
 }
 
 export interface ReportRow {

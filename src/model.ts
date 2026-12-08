@@ -1,8 +1,13 @@
+import type {WakeScheduler} from "./wake-scheduler";
+
 export const appName = "Aglnk";
+export const automaticWakeIntervals = [30_000,60_000,300_000] as const;
+export const automaticWakeLimit = automaticWakeIntervals.length;
 export type Role = "gemini" | "dot";
 export interface Principal {role: Role; client: string}
 export interface Env {
   DB: D1Database; OAUTH_KV: KVNamespace; ARTIFACTS: R2Bucket; ASSETS: Fetcher;
+  WAKE_SCHEDULER: DurableObjectNamespace<WakeScheduler>;
   PUBLIC_ORIGIN:string; ADMIN_KEY?: string; GEMINI_PAIR_KEY?: string; DOT_PAIR_KEY?: string;
   CALLBACK_HOST?: string; CALLBACK_PATH_PREFIX?: string;
   WEBHOOK_ENCRYPTION_KEY?: string;

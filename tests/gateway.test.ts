@@ -1,11 +1,14 @@
 import {afterAll,beforeAll,describe,expect,it} from "vitest";
 import {Miniflare} from "miniflare";
 import {createHash,createHmac,generateKeyPairSync,randomUUID} from "node:crypto";
-import {readFile} from "node:fs/promises";
+import {readdir,readFile} from "node:fs/promises";
 import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {StreamableHTTPClientTransport} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {unstable_splitSqlQuery} from "wrangler";
+import {wakeAlarmQuery} from "../src/events";
 
 const origin="https://aglnk.example.test", callback="https://callback.example.test/events/agent";
+const secondaryCallback="https://callback.example.test/events/secondary";
 const admin="admin-key-".repeat(6), dotKey="dot-key-".repeat(6), gemKey="gemini-key-".repeat(6);
 const secretBytes=Buffer.alloc(32,9);
 let worker:Miniflare, dot:{id:string;access_token:string}, gem:{id:string;access_token:string}, other:{id:string;access_token:string};
@@ -94,6 +97,7 @@ beforeAll(async()=>{
   const pkcs1Pem=privateKey.export({format:"pem",type:"pkcs1"}).toString();
   worker=new Miniflare({unsafeTriggerHandlers:true,workers:[{name:"aglnk",modules:true,scriptPath:".deploy/index.js",compatibilityDate:"2025-09-15",compatibilityFlags:["nodejs_compat", "global_fetch_strictly_public"],
     d1Databases:["DB"],kvNamespaces:["OAUTH_KV"],r2Buckets:["ARTIFACTS"],
+    durableObjects:{WAKE_SCHEDULER:{className:"WakeScheduler",useSQLite:true}},
     serviceBindings:{ASSETS:async () => new Response("admin assets")},
     bindings:{PUBLIC_ORIGIN:origin,ADMIN_KEY:admin,DOT_PAIR_KEY:dotKey,GEMINI_PAIR_KEY:gemKey,CALLBACK_HOST:"callback.example.test",
       CALLBACK_PATH_PREFIX:"/events/",WEBHOOK_ENCRYPTION_KEY:Buffer.alloc(32,7).toString("base64"),GITHUB_APP_ID:"2",GITHUB_INSTALLATION_ID:"7",
@@ -128,7 +132,7 @@ beforeAll(async()=>{
         if(url.pathname.endsWith("/git/trees")){sentTree=await req.json();return Response.json({sha:"d".repeat(40)});}
         return Response.json({mock:true});
       }
-      if(url.href!==callback) return new Response(null,{status:404});
+      if(url.href!==callback && url.href!==secondaryCallback) return new Response(null,{status:404});
       const body=await req.text(), id=req.headers.get("webhook-id"), t=req.headers.get("webhook-timestamp");
       const expected=createHmac("sha256",secretBytes).update(id+"."+t+"."+body).digest("base64");
       if(req.headers.get("webhook-signature")!=="v1,"+expected || !req.headers.get("X-MCP-Subscription-Id"))
@@ -138,17 +142,53 @@ beforeAll(async()=>{
       if(event.eventId!==id) return new Response(null,{status:400});
       if(onWebhook){const hook=onWebhook;onWebhook=undefined;await hook();}
       deliveries.push(event);
-      return new Response(null,{status:webhookStatus});
+      return new Response(null,{status:url.href===secondaryCallback?503:webhookStatus});
     }
   }]});
-  const sql=[await readFile("migrations/0001.sql","utf8"),await readFile("migrations/0003_admin_sessions.sql","utf8"),await readFile("migrations/0004_request_title.sql","utf8"),await readFile("migrations/0005_client_alias.sql","utf8"),await readFile("migrations/0006_repos.sql","utf8"),await readFile("migrations/0007_github_connection.sql","utf8"),await readFile("migrations/0008_github_app.sql","utf8")].join("\n");
+  // The legacy queue test applies 0002 to its own fixtures.
+  const files=(await readdir("migrations")).filter(name=>name.endsWith(".sql")&&!name.startsWith("0002_")).sort();
   const database=await db();
-  await database.batch(sql.split(";").map(s=>s.trim()).filter(Boolean).map(s=>database.prepare(s)));
+  for(const file of files) {
+    const sql=await readFile("migrations/"+file,"utf8");
+    await database.batch(unstable_splitSqlQuery(sql).map(statement=>database.prepare(statement)));
+  }
   dot=await connect("dot"); gem=await connect("gemini"); other=await connect("gemini");
 },30000);
 afterAll(async()=>{await worker?.dispose();});
 
 describe("aglnk worker",()=>{
+  it("plans alarms from queued requests and only retries the current generation",async()=>{
+    const thread=nonce(), id=nonce(), completed=nonce();
+    const {result:{id:subscription}}=await (await subscribe(thread)).json() as {result:{id:string}};
+    const database=await db(), t=Date.now(), retryAt=t+120_000;
+    const insert=database.prepare(`INSERT INTO requests(id,client,request_key,thread,kind,body,status,created,ready,updated,
+      wake_generation,wake_at,automatic_wakes) VALUES(?,?,?,?,'task','fixture',?,?,?,?,3,?,3)`);
+    await database.batch([
+      insert.bind(id,gem.id,id,thread,"queued",t-120_000,t-120_000,t-120_000,t-120_000),
+      insert.bind(completed,gem.id,completed,thread,"done",t-120_000,t-120_000,t-120_000,t-120_000),
+      database.prepare("INSERT INTO deliveries(subscription,request,next,state) VALUES(?,?,0,'pending')").bind(subscription,id),
+      database.prepare(`INSERT INTO wake_deliveries(subscription,request,next,state,generation) VALUES
+        (?, ?, 0, 'pending', 1), (?, ?, 0, 'pending', 2), (?, ?, ?, 'pending', 3), (?, ?, 0, 'pending', 3)`)
+        .bind(subscription,id,subscription,id,subscription,id,retryAt,subscription,completed)
+    ]);
+    const plan=await database.prepare("EXPLAIN QUERY PLAN "+wakeAlarmQuery).bind(t).all<{detail:string}>();
+    const details=plan.results.map(row=>row.detail).join("\n");
+    expect(details).not.toMatch(/MATERIALIZE request_deliveries|SCAN (?:d|deliveries|wake_deliveries)\b|\b(?:deliveries|wake_deliveries)_ready\b/);
+    for(const index of ["deliveries_request_generation","wake_deliveries_request_generation"]) {
+      expect(details).toContain(`${index} (request=? AND generation=?)`);
+    }
+    expect(await database.prepare(wakeAlarmQuery).bind(t).first("deadline")).toBe(retryAt);
+    await drain();
+    const observed=()=>deliveries.filter(d=>d.data.thread===thread).map(d=>d.eventId);
+    expect(observed()).toHaveLength(0);
+    await database.prepare("UPDATE wake_deliveries SET next=? WHERE request=? AND generation=3").bind(Date.now()+1000,id).run();
+    await drain();
+    await expect.poll(observed,{timeout:4000}).toEqual([`evt_${id}_3`]);
+    await tool(dot.access_token,"report_result",{id,status:"done",message:"handled"});
+    await database.prepare("DELETE FROM subscriptions WHERE id=?").bind(subscription).run();
+    // Other tests assert exact counts on the webhook fixture.
+    deliveries.splice(deliveries.findIndex(d=>d.data.thread===thread),1);
+  });
   it("issues a private Gemini OAuth client from the admin console and binds it to Gemini",async()=>{
     const redirect="https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-fixture";
     const create=(uri=redirect,key=admin,requestOrigin=origin,alias?:string)=>worker.dispatchFetch(origin+"/admin/api/gemini-client",{
@@ -267,6 +307,143 @@ describe("aglnk worker",()=>{
       await tool(dot.access_token,"report_result",{id,status:"done",message:"handled"});
     }
   });
+  it("rejects emergency wakes without an eligible subscription or the proper admin origin",async()=>{
+    const thread=nonce();
+    const r=await ask("task",{thread});
+    const path=`request/${r.id}/wake`;
+    expect((await api(path,{},dot.access_token)).status).toBe(401);
+    expect((await worker.dispatchFetch(origin+"/admin/api/"+path,{method:"POST",
+      headers:{Authorization:"Bearer "+admin,Origin:"https://wrong.example.test"}})).status).toBe(403);
+    expect((await api(path,{})).status).toBe(409);
+    const state=await (await api("state")).json() as {requests:unknown[]};
+    expect(state.requests).toContainEqual(expect.objectContaining({id:r.id,status:"queued",delivery_state:"unavailable",wake_available:0}));
+    const database=await db();
+    await database.prepare("UPDATE requests SET ready=0 WHERE id=?").bind(r.id).run();
+    await drain();
+    for(const expected of [2,3]) {
+      await database.prepare("UPDATE requests SET wake_at=0 WHERE id=?").bind(r.id).run();
+      await drain();
+      expect(await database.prepare("SELECT automatic_wakes FROM requests WHERE id=?").bind(r.id).first("automatic_wakes")).toBe(expected);
+    }
+    await database.prepare("UPDATE requests SET wake_at=0 WHERE id=?").bind(r.id).run();
+    await drain();
+    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"failed",result:expect.stringContaining("仍未领取")});
+    expect(deliveries.filter(d=>d.data.request_id===r.id)).toHaveLength(0);
+  });
+  it("keeps the first receipt and its full claim window when the subscription expires",async()=>{
+    const thread=nonce();
+    const subscription=await (await subscribe(thread)).json() as {result:{id:string}};
+    const r=await ask("task",{thread});
+    const database=await db();
+    const request=()=>database.prepare("SELECT status,wake_generation,wake_sent_at FROM requests WHERE id=?").bind(r.id).first();
+    await expect.poll(request).toMatchObject({status:"queued",wake_generation:0,wake_sent_at:expect.any(Number)});
+    const sent=await request();
+    await database.batch([
+      database.prepare("UPDATE requests SET ready=0 WHERE id=?").bind(r.id),
+      database.prepare("UPDATE subscriptions SET expires=0 WHERE id=?").bind(subscription.result.id)
+    ]);
+    await drain();
+    expect(await database.prepare("SELECT 1 FROM deliveries WHERE request=?").bind(r.id).first()).toBeNull();
+    expect(await request()).toEqual(sent);
+    const state=await (await api("state")).json() as {requests:unknown[]};
+    expect(state.requests).toContainEqual(expect.objectContaining({id:r.id,status:"queued",delivery_state:"sent",wake_available:0}));
+    expect((await api(`request/${r.id}/wake`,{})).status).toBe(409);
+    await database.prepare("UPDATE requests SET wake_sent_at=0 WHERE id=?").bind(r.id).run();
+    await drain();
+    expect(await request()).toMatchObject({status:"queued",wake_generation:1,wake_sent_at:null});
+    await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"handled"});
+  });
+  it("records success written by both older Worker delivery formats before subscription cleanup",async()=>{
+    const thread=nonce();
+    const subscription=await (await subscribe(thread)).json() as {result:{id:string}};
+    const database=await db(), receivedAt=Date.now(), ready=receivedAt-120_000;
+    const ids=[nonce(),nonce()];
+    for (const [generation,id] of ids.entries()) {
+      await database.batch([
+        database.prepare(`INSERT INTO requests(id,client,request_key,thread,kind,body,status,created,ready,updated,wake_generation)
+          VALUES(?,?,?,?,'task','fixture','queued',?,?,?,?)`).bind(id,gem.id,id,thread,ready,ready,ready,generation),
+        database.prepare("INSERT INTO deliveries(subscription,request,next,state,generation,attempts) VALUES(?,?,?,'pending',?,2)")
+          .bind(subscription.result.id,id,receivedAt,generation)
+      ]);
+    }
+    await database.batch([
+      // The release before wake tracking only changed state and next.
+      database.prepare("UPDATE deliveries SET state='sent',next=? WHERE request=?").bind(receivedAt+60_000,ids[0]),
+      // The first wake scheduler wrote a receipt on the delivery only.
+      database.prepare("UPDATE deliveries SET state='sent',next=?,sent_at=? WHERE request=? AND generation=1")
+        .bind(receivedAt+60_000,receivedAt,ids[1]),
+      database.prepare("UPDATE subscriptions SET expires=0 WHERE id=?").bind(subscription.result.id)
+    ]);
+    await drain();
+    const state=await (await api("state")).json() as {requests:unknown[]};
+    for (const [generation,id] of ids.entries()) {
+      expect(await database.prepare("SELECT wake_generation,wake_sent_at FROM requests WHERE id=?").bind(id).first())
+        .toEqual({wake_generation:generation,wake_sent_at:receivedAt});
+      expect(await database.prepare("SELECT 1 FROM deliveries WHERE request=?").bind(id).first()).toBeNull();
+      expect(state.requests).toContainEqual(expect.objectContaining({id,status:"queued",delivery_state:"sent",wake_available:0}));
+      await tool(dot.access_token,"report_result",{id,status:"done",message:"handled"});
+    }
+  });
+  it("honors each claim deadline once one subscription accepts, even if another keeps retrying",async()=>{
+    const thread=nonce();
+    const primary=await (await subscribe(thread)).json() as {result:{id:string}};
+    const secondary=await (await subscribe(thread,secondaryCallback)).json() as {result:{id:string}};
+    const r=await ask("task",{thread});
+    const database=await db();
+    const delivery=(sub:string)=>database.prepare(`SELECT generation,state FROM request_deliveries
+      WHERE subscription=? AND request=? ORDER BY generation DESC LIMIT 1`)
+      .bind(sub,r.id).first();
+    for(const generation of [0,1,2,3]) {
+      await expect.poll(()=>delivery(primary.result.id)).toEqual({generation,state:"sent"});
+      expect(await delivery(secondary.result.id)).toEqual({generation,state:"pending"});
+      await database.prepare("UPDATE requests SET wake_sent_at=0 WHERE id=?").bind(r.id).run();
+      await drain();
+    }
+    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"failed"});
+    await database.prepare("DELETE FROM subscriptions WHERE thread=?").bind(thread).run();
+  });
+  it("isolates new wake deliveries from matching late callbacks by the original Worker",async()=>{
+    const thread=nonce();
+    const {result:{id:subscription}}=await (await subscribe(thread)).json() as {result:{id:string}};
+    const database=await db();
+    const secret=await database.prepare("SELECT secret FROM subscriptions WHERE id=?").bind(subscription).first<string>("secret");
+    // The original Worker matches the attempt number, subscription and secret, without a generation.
+    const legacyUpdate=database.prepare(`UPDATE deliveries SET state=?,next=? WHERE subscription=? AND request=? AND attempts=?
+      AND EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND secret=?)`);
+    for(const legacyState of ["sent","dead","pending"]) {
+      const id=nonce(), queuedAt=Date.now();
+      const legacyNext=queuedAt+75_000;
+      await database.batch([
+        database.prepare(`INSERT INTO requests(id,client,request_key,thread,kind,body,status,created,ready,updated)
+          VALUES(?,?,?,?,'task','fixture','queued',?,?,?)`).bind(id,gem.id,id,thread,queuedAt,queuedAt,queuedAt),
+        database.prepare("INSERT INTO deliveries(subscription,request,next,state,attempts) VALUES(?,?,?,'pending',1)")
+          .bind(subscription,id,queuedAt+30_000)
+      ]);
+      const current=()=>database.prepare("SELECT generation,state,attempts,next,sent_at FROM wake_deliveries WHERE subscription=? AND request=?")
+        .bind(subscription,id).first();
+      const writeLegacy=()=>legacyUpdate.bind(legacyState,legacyNext,subscription,id,1,subscription,secret).run();
+      let sawInFlight=false;
+      onWebhook=async()=>{
+        const inFlight=await current();
+        expect(inFlight).toMatchObject({generation:1,state:"pending",attempts:1,sent_at:null});
+        expect((await writeLegacy()).meta.changes).toBe(1);
+        expect(await current()).toEqual(inFlight);
+        sawInFlight=true;
+      };
+      expect((await api(`request/${id}/wake`,{})).status).toBe(202);
+      await expect.poll(current).toMatchObject({generation:1,state:"sent",attempts:1,sent_at:expect.any(Number)});
+      expect(sawInFlight).toBe(true);
+      const delivered=await current();
+      const receipt=()=>database.prepare("SELECT wake_sent_at FROM requests WHERE id=?").bind(id).first("wake_sent_at");
+      expect(await receipt()).toBe(delivered?.sent_at);
+      expect((await writeLegacy()).meta.changes).toBe(1);
+      expect(await current()).toEqual(delivered);
+      expect(await receipt()).toBe(delivered?.sent_at);
+      expect(deliveries.filter(d=>d.data.request_id===id).map(d=>d.eventId)).toEqual([`evt_${id}_1`]);
+      await tool(dot.access_token,"report_result",{id,status:"done",message:"handled"});
+    }
+    await database.prepare("DELETE FROM subscriptions WHERE thread=?").bind(thread).run();
+  });
   it("delivers signed discussions and handles progress, result, follow-up and isolated artifacts",async()=>{
     expect((await (await subscribe(undefined,"https://callback.example.test.evil.test/events/agent")).json() as any).error.code).toBe(-32015);
     expect((await (await subscribe()).json() as any).result.id).toMatch(/^sub_/);
@@ -315,12 +492,144 @@ describe("aglnk worker",()=>{
     expect(await tool(dot.access_token,"get_request",{id:r.id})).toMatchObject({kind:"task",status:"queued"});
     await expect.poll(()=>deliveries.filter(d=>d.data.request_id===r.id).length).toBe(1);
     await expect.poll(async()=>Number((await (await db()).prepare("SELECT next FROM deliveries WHERE request=?").bind(r.id).first("next"))) - Date.now()).toBeGreaterThan(20000);
+    const database=await db();
+    await database.prepare("UPDATE requests SET ready=0 WHERE id=?").bind(r.id).run();
+    await drain();
+    expect(await database.prepare("SELECT wake_generation FROM requests WHERE id=?").bind(r.id).first("wake_generation")).toBe(0);
     webhookStatus=204;
-    await (await db()).prepare("UPDATE deliveries SET next=0 WHERE request=?").bind(r.id).run();
+    await database.prepare("UPDATE deliveries SET next=0 WHERE request=?").bind(r.id).run();
     await drain();
     await expect.poll(()=>deliveries.filter(d=>d.data.request_id===r.id).length).toBe(2);
     expect(new Set(deliveries.filter(d=>d.data.request_id===r.id).map(d=>d.eventId)).size).toBe(1);
     expect(deliveries.find(d=>d.data.request_id===r.id)?.data).toEqual({request_id:r.id,thread:r.thread,kind:"task"});
+  });
+  it("retries the final wake on its own alarm before it can time out",async()=>{
+    const id=nonce(), database=await db(), queuedAt=Date.now()-120_000;
+    await database.prepare(`INSERT INTO requests(id,client,request_key,thread,kind,body,status,created,ready,updated,
+      wake_generation,wake_at,automatic_wakes) VALUES(?,?,?,?,'task','fixture','queued',?,?,?,3,?,3)`)
+      .bind(id,gem.id,id,id,queuedAt,queuedAt,queuedAt,queuedAt).run();
+    const observed=()=>deliveries.filter(d=>d.data.request_id===id);
+    webhookStatus=503;
+    try {
+      await drain();
+      expect(observed().map(event=>event.eventId)).toEqual([`evt_${id}_3`]);
+      expect(await tool(gem.access_token,"get_result",{id})).toMatchObject({status:"queued"});
+    } finally {
+      webhookStatus=204;
+    }
+    await database.prepare("UPDATE wake_deliveries SET next=? WHERE request=?").bind(Date.now()+1000,id).run();
+    await drain();
+    expect(observed()).toHaveLength(1);
+    await expect.poll(()=>observed().map(event=>event.eventId),{timeout:4000}).toEqual([`evt_${id}_3`,`evt_${id}_3`]);
+    await expect.poll(()=>database.prepare("SELECT wake_sent_at FROM requests WHERE id=?").bind(id).first("wake_sent_at"))
+      .toEqual(expect.any(Number));
+    expect(await tool(gem.access_token,"get_result",{id})).toMatchObject({status:"queued"});
+    await database.prepare("UPDATE requests SET wake_sent_at=0 WHERE id=?").bind(id).run();
+    await drain();
+    expect(await tool(gem.access_token,"get_result",{id})).toMatchObject({status:"failed"});
+  });
+  it("drains batches of unsent final wakes before any claim window can expire",async()=>{
+    const database=await db(), thread=nonce(), queuedAt=Date.now()-120_000;
+    const ids=Array.from({length:55},()=>nonce());
+    const insert=database.prepare(`INSERT INTO requests(id,client,request_key,thread,kind,body,status,created,ready,updated,
+      wake_generation,wake_at,automatic_wakes) VALUES(?,?,?,?,'task','fixture','queued',?,?,?,3,?,3)`);
+    await database.batch(ids.map(id=>insert.bind(id,gem.id,id,thread,queuedAt,queuedAt,queuedAt,queuedAt)));
+    await drain();
+    await expect.poll(async()=>await database.prepare(`SELECT COUNT(*) AS count FROM requests
+      WHERE thread=? AND status='queued' AND wake_generation=3 AND wake_sent_at IS NOT NULL`).bind(thread).first("count"),
+      {timeout:8000}).toBe(ids.length);
+    const observed=deliveries.filter(d=>d.data.thread===thread);
+    expect(observed.map(d=>d.eventId).sort()).toEqual(ids.map(id=>`evt_${id}_3`).sort());
+    await database.prepare("UPDATE requests SET status='done' WHERE thread=?").bind(thread).run();
+  },10000);
+  it("wakes at 30 seconds, one minute and five minutes, then fails if unclaimed",async()=>{
+    expect((await (await subscribe()).json() as any).result.id).toMatch(/^sub_/);
+    const r=await ask("task");
+    const database=await db();
+    const observed=()=>deliveries.filter(d=>d.data.request_id===r.id);
+    const delivery=()=>database.prepare("SELECT generation,state FROM request_deliveries WHERE request=? ORDER BY generation DESC LIMIT 1").bind(r.id).first();
+    const ageDelivery=(seconds:number)=>database.prepare("UPDATE requests SET wake_sent_at=? WHERE id=?")
+      .bind(Date.now()-seconds*1000,r.id).run();
+    await expect.poll(delivery).toEqual({generation:0,state:"sent"});
+    const delays=[30,60,300];
+    for(const [generation,delay] of delays.entries()) {
+      await ageDelivery(delay-5);
+      await drain();
+      expect(await delivery()).toEqual({generation,state:"sent"});
+      await ageDelivery(delay+5);
+      await Promise.all([drain(),drain()]);
+      await expect.poll(delivery).toEqual({generation:generation+1,state:"sent"});
+      expect(observed()).toHaveLength(generation+2);
+    }
+    await ageDelivery(25);
+    await drain();
+    const state=await (await api("state")).json() as {requests:unknown[]};
+    expect(state.requests).toContainEqual(expect.objectContaining({id:r.id,status:"queued",delivery_state:"sent",automatic_wakes:3}));
+    await ageDelivery(35);
+    await drain();
+    expect(await tool(gem.access_token,"get_result",{id:r.id})).toMatchObject({status:"failed",result:expect.stringContaining("仍未领取")});
+    expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:false});
+    expect(new Set(observed().map(event=>event.eventId)).size).toBe(4);
+    expect(observed().map(event=>event.data)).toEqual(Array(4).fill({request_id:r.id,thread:r.thread,kind:"task"}));
+  });
+  it("runs the next wake alarm without waiting for a cron tick",async()=>{
+    const request_key=nonce();
+    const r=await ask("task",{request_key});
+    const database=await db();
+    const delivery=()=>database.prepare("SELECT generation,state FROM request_deliveries WHERE request=? ORDER BY generation DESC LIMIT 1").bind(r.id).first();
+    await expect.poll(delivery).toEqual({generation:0,state:"sent"});
+    await database.prepare("UPDATE requests SET wake_sent_at=? WHERE id=?").bind(Date.now()-28_000,r.id).run();
+    expect((await ask("task",{request_key})).id).toBe(r.id);
+    expect(await delivery()).toEqual({generation:0,state:"sent"});
+    await expect.poll(delivery,{timeout:4500}).toEqual({generation:1,state:"sent"});
+    await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"handled"});
+  });
+  it("allows an emergency wake with a cooldown and preserves the automatic wake budget",async()=>{
+    const r=await ask("task");
+    const database=await db();
+    const delivery=()=>database.prepare("SELECT generation,state FROM request_deliveries WHERE request=? ORDER BY generation DESC LIMIT 1").bind(r.id).first();
+    await expect.poll(delivery).toEqual({generation:0,state:"sent"});
+
+    const path=`request/${r.id}/wake`;
+    const outcomes=await Promise.all([api(path,{}),api(path,{})]);
+    expect(outcomes.map(response=>response.status).sort()).toEqual([202,429]);
+    await expect.poll(delivery).toEqual({generation:1,state:"sent"});
+    expect(await database.prepare("SELECT automatic_wakes FROM requests WHERE id=?").bind(r.id).first()).toEqual({automatic_wakes:0});
+    expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:true});
+    expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:false});
+    expect((await api(path,{})).status).toBe(409);
+    await drain();
+    expect(deliveries.filter(d=>d.data.request_id===r.id)).toHaveLength(2);
+    await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"handled"});
+  });
+  it("skips due automatic wakes and pending transport retries after Dot claims the request",async()=>{
+    expect((await (await subscribe()).json() as any).result.id).toMatch(/^sub_/);
+    const sent=await ask("task");
+    const database=await db();
+    const deliveryState=(request:string)=>database.prepare("SELECT state FROM deliveries WHERE request=?").bind(request).first("state");
+    await expect.poll(()=>deliveryState(sent.id)).toBe("sent");
+    let pending:{id:string};
+    webhookStatus=503;
+    try {
+      pending=await ask("task");
+      const next=()=>database.prepare("SELECT next FROM deliveries WHERE request=? AND state='pending'").bind(pending.id).first("next");
+      await expect.poll(async()=>Number(await next())-Date.now()).toBeGreaterThan(20_000);
+    } finally {
+      webhookStatus=204;
+    }
+    await database.batch([
+      database.prepare("UPDATE requests SET wake_sent_at=0 WHERE id=?").bind(sent.id),
+      database.prepare("UPDATE deliveries SET next=0 WHERE request=?").bind(pending.id)
+    ]);
+    for (const {id} of [sent,pending]) {
+      expect(await tool(dot.access_token,"claim_request",{id})).toMatchObject({claimed:true});
+    }
+    await drain();
+    for (const {id} of [sent,pending]) {
+      expect(deliveries.filter(d=>d.data.request_id===id)).toHaveLength(1);
+      expect(await database.prepare("SELECT wake_generation FROM requests WHERE id=?").bind(id).first("wake_generation")).toBe(0);
+      await tool(dot.access_token,"report_result",{id,status:"done",message:"handled"});
+    }
   });
   it("returns Dot's reply in the original ask_dot call by default",async()=>{
     const thread=nonce();

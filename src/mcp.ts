@@ -3,7 +3,8 @@ import {WebStandardStreamableHTTPServerTransport} from "@modelcontextprotocol/sd
 import {z} from "zod";
 import {appName,type Env,type Principal,Problem,revoked,stmt} from "./model";
 import {ask,claim,report,finish,result} from "./bridge";
-import {eventMethod,flush} from "./events";
+import {eventMethod} from "./events";
+import {flushAndSchedule} from "./wake-scheduler";
 import {githubTools,githubCall} from "./github";
 import {putArtifact,readArtifact,transferLink,maxTransfer} from "./artifacts";
 
@@ -87,7 +88,7 @@ export async function mcp(req:Request,env:Env,ctx:ExecutionContext,p:Principal) 
       } catch (e) {return {isError:true,content:[{type:"text",text:safe(e).message}]};}
     }) as ToolCallback<T["shape"]>);
   }
-  const kick=()=>ctx.waitUntil(flush(env).catch(()=>{}));
+  const kick=()=>ctx.waitUntil(flushAndSchedule(env).catch(()=>{}));
   if(p.role==="gemini") register("ask_dot",`Send a discussion or task to Dot. Set wait_seconds based on how long you expect the reply to take. The default is ${maxWaitSeconds} seconds. Use a fresh request_key for each new request and reuse it for retries. If the result includes next_check, call get_result once in this turn, adjusting wait_seconds if the latest progress gives a better estimate.`,
     z.object({request_key:key,thread:id.optional(),parent:id.optional(),kind:z.enum(["discussion","task"]),title,message,wait_seconds:waitSeconds}),false,
     async a=>{
