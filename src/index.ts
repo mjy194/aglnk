@@ -3,7 +3,7 @@ import {Hono} from "hono";
 import {z} from "zod";
 import {appName,type Env,type Principal,Problem,b64,enc,equal,now,stmt,revoked} from "./model";
 import {mcp,bounded} from "./mcp";
-import {currentDeliveryState,eligibleSubscription,wakeRequest} from "./events";
+import {currentDeliveryState,eligibleSubscription,manualWakeCooldownSeconds,wakeRequest} from "./events";
 import {flushAndSchedule} from "./wake-scheduler";
 import {transfer} from "./artifacts";
 import {completeGitHubManifest,createGitHubManifest,deleteManagedGitHubApp,disconnectGitHubInstallation,getGitHubStatus,listAppInstallations,listInstallationRepos,repoSchema,saveManualGitHubApp,verifyAndSaveInstallation} from "./github";
@@ -416,7 +416,7 @@ app.post("/admin/api/request/:id/wake",async c=>{
     case "missing": return c.text("请求不存在。",404,privateHeaders);
     case "inactive": return c.text("只有排队中或已超时的请求可以重新唤醒。",409,privateHeaders);
     case "unavailable": return c.text("当前没有可接收该请求的 Dot 订阅。",409,privateHeaders);
-    case "cooldown": return c.text("刚刚已请求唤醒，请至少间隔一分钟。",429,privateHeaders);
+    case "cooldown": return c.text(`同一请求的两次手动唤醒需至少间隔 ${manualWakeCooldownSeconds} 秒。`,429,privateHeaders);
   }
   c.executionCtx.waitUntil(flushAndSchedule(c.env,id.data).catch(()=>{}));
   return c.json({ok:true},202,privateHeaders);

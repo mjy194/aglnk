@@ -2,7 +2,7 @@ import {z} from "zod";
 import {automaticWakeIntervals, automaticWakeLimit, b64, enc, equal, type Env, type Principal, Problem, now, stmt, unb64} from "./model";
 
 const name = "request.ready";
-const minute = 60_000;
+export const manualWakeCooldownSeconds = 5;
 const finalClaimWindow = 30_000;
 const deliveryTables = ["deliveries","wake_deliveries"] as const;
 type DeliveryTable = typeof deliveryTables[number];
@@ -130,11 +130,12 @@ export async function eventMethod(env:Env,p:Principal,method:string,params:unkno
 export async function wakeRequest(env:Env,id:string) {
   const t=now();
   const scheduled=await stmt(env,`UPDATE requests AS r SET wake_generation=wake_generation+1,wake_at=?1,wake_sent_at=NULL,
+    manual_wake_at=?1,
     automatic_wakes=CASE WHEN timed_out_at IS NOT NULL THEN 0 ELSE automatic_wakes END,
     status='queued',result=NULL,timed_out_at=NULL,updated=?1
     WHERE r.id=?2 AND (r.status='queued' OR (r.status='failed' AND r.timed_out_at IS NOT NULL))
-    AND r.ready IS NOT NULL AND (r.wake_at IS NULL OR r.wake_at<=?3)
-    AND EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) RETURNING id`,t,id,t-minute).first();
+    AND r.ready IS NOT NULL AND (r.manual_wake_at IS NULL OR r.manual_wake_at<=?3)
+    AND EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) RETURNING id`,t,id,t-manualWakeCooldownSeconds*1000).first();
   if(scheduled) return "scheduled";
   const current=await stmt(env,`SELECT r.status,r.ready,r.timed_out_at,
     EXISTS(SELECT 1 FROM subscriptions s WHERE ${eligibleSubscription}) AS available

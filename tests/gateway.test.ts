@@ -584,30 +584,40 @@ describe("aglnk worker",()=>{
     await expect.poll(delivery,{timeout:4500}).toEqual({generation:1,state:"sent"});
     await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"handled"});
   });
-  it("allows an emergency wake with a cooldown and preserves the automatic wake budget",async()=>{
+  it("allows a manual wake after an automatic wake and limits manual repeats for five seconds",async()=>{
+    expect(await (await subscribe()).json()).toMatchObject({result:{id:expect.stringMatching(/^sub_/)}});
     const r=await ask("task");
     const database=await db();
     const delivery=()=>database.prepare("SELECT generation,state FROM request_deliveries WHERE request=? ORDER BY generation DESC LIMIT 1").bind(r.id).first();
     await expect.poll(delivery).toEqual({generation:0,state:"sent"});
+    await database.prepare("UPDATE requests SET wake_sent_at=? WHERE id=?").bind(Date.now()-35_000,r.id).run();
+    await drain();
+    await expect.poll(delivery).toEqual({generation:1,state:"sent"});
 
     const path=`request/${r.id}/wake`;
     const outcomes=await Promise.all([api(path,{}),api(path,{})]);
     expect(outcomes.map(response=>response.status).sort()).toEqual([202,429]);
-    await expect.poll(delivery).toEqual({generation:1,state:"sent"});
-    expect(await database.prepare("SELECT automatic_wakes FROM requests WHERE id=?").bind(r.id).first()).toEqual({automatic_wakes:0});
+    await expect.poll(delivery).toEqual({generation:2,state:"sent"});
+    await database.prepare("UPDATE requests SET manual_wake_at=? WHERE id=?").bind(Date.now()-5_000,r.id).run();
+    expect((await api(path,{})).status).toBe(202);
+    await expect.poll(delivery).toEqual({generation:3,state:"sent"});
+    expect(await database.prepare("SELECT automatic_wakes FROM requests WHERE id=?").bind(r.id).first()).toEqual({automatic_wakes:1});
     expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:true});
     expect(await tool(dot.access_token,"claim_request",{id:r.id})).toMatchObject({claimed:false});
     expect((await api(path,{})).status).toBe(409);
     await drain();
-    expect(deliveries.filter(d=>d.data.request_id===r.id)).toHaveLength(2);
+    expect(deliveries.filter(d=>d.data.request_id===r.id)).toHaveLength(4);
     await tool(dot.access_token,"report_result",{id:r.id,status:"done",message:"handled"});
   });
   it("reopens a pickup timeout on the original request with a new wake budget",async()=>{
+    expect(await (await subscribe()).json()).toMatchObject({result:{id:expect.stringMatching(/^sub_/)}});
     const request_key=nonce(), r=await ask("task",{request_key});
     const database=await db();
     await expect.poll(()=>database.prepare("SELECT wake_sent_at FROM requests WHERE id=?").bind(r.id).first("wake_sent_at"))
       .toEqual(expect.any(Number));
-    await database.prepare(`UPDATE requests SET automatic_wakes=3,wake_sent_at=0,wake_at=0 WHERE id=?`).bind(r.id).run();
+    const finalWakeAt=Date.now()-35_000;
+    await database.prepare(`UPDATE requests SET automatic_wakes=3,wake_sent_at=?,wake_at=? WHERE id=?`)
+      .bind(finalWakeAt,finalWakeAt,r.id).run();
     await drain();
     expect(await tool(gem.access_token,"get_result",{id:r.id,wait_seconds:1}))
       .toMatchObject({status:"timed_out",wait_timed_out:false});
